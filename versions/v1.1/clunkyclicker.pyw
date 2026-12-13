@@ -1,0 +1,2216 @@
+"""
+ClunkyClicker - autoclicker, macro runner and vertical mouse inverter for Windows.
+
+Hotkeys (defaults, all changeable on the Settings tab):
+    F6  start / stop the autoclicker
+    F7  toggle mouse inversion (vertical by default)
+    F8  start / stop the macro
+    F9  add a click step at the current cursor position to the macro
+
+Pure Python 3 + Tkinter + Win32 (ctypes). No third-party packages.
+"""
+import ctypes
+import ctypes.wintypes as wt
+import json
+import os
+import queue
+import random
+import re
+import struct
+import sys
+import threading
+import zlib
+import time
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+APP = "ClunkyClicker"
+VERSION = "1.1"
+
+if sys.platform != "win32":
+    sys.exit("ClunkyClicker runs on Windows only.")
+
+import winsound  # noqa: E402  (Windows only)
+
+# Physical-pixel coordinates everywhere, so picked points match SetCursorPos on scaled displays.
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+# --------------------------------------------------------------------------------------
+# Win32 plumbing
+# --------------------------------------------------------------------------------------
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+winmm = ctypes.WinDLL("winmm")
+
+ULONG_PTR = ctypes.c_size_t
+LRESULT = ctypes.c_ssize_t
+
+WH_KEYBOARD_LL, WH_MOUSE_LL = 13, 14
+WM_QUIT, WM_APP = 0x0012, 0x8000
+WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x100, 0x101, 0x104, 0x105
+WM_MOUSEMOVE = 0x200
+LLKHF_INJECTED, LLMHF_INJECTED = 0x10, 0x01
+INPUT_MOUSE, INPUT_KEYBOARD = 0, 1
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_WHEEL = 0x0800
+KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 0x1, 0x2
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 76, 77, 78, 79
+SM_CXSCREEN, SM_CYSCREEN = 0, 1
+MSG_SET_MOUSE_HOOK = WM_APP + 1
+
+MAGIC = 0xC1A7C1A7  # dwExtraInfo tag on every event we inject, so our own hook ignores it
+
+BUTTONS = {
+    "Left": (0x0002, 0x0004),
+    "Right": (0x0008, 0x0010),
+    "Middle": (0x0020, 0x0040),
+}
+
+
+class POINT(ctypes.Structure):
+    _fields_ = [("x", wt.LONG), ("y", wt.LONG)]
+
+
+class MSLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("pt", POINT), ("mouseData", wt.DWORD), ("flags", wt.DWORD),
+                ("time", wt.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", wt.DWORD), ("scanCode", wt.DWORD), ("flags", wt.DWORD),
+                ("time", wt.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wt.LONG), ("dy", wt.LONG), ("mouseData", wt.DWORD),
+                ("dwFlags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wt.WORD), ("wScan", wt.WORD), ("dwFlags", wt.DWORD),
+                ("time", wt.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", wt.DWORD), ("wParamL", wt.WORD), ("wParamH", wt.WORD)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wt.DWORD), ("u", _INPUTUNION)]
+
+
+HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wt.HINSTANCE, wt.DWORD]
+user32.SetWindowsHookExW.restype = wt.HANDLE
+user32.UnhookWindowsHookEx.argtypes = [wt.HANDLE]
+user32.CallNextHookEx.argtypes = [wt.HANDLE, ctypes.c_int, wt.WPARAM, wt.LPARAM]
+user32.CallNextHookEx.restype = LRESULT
+user32.SendInput.argtypes = [wt.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+user32.SendInput.restype = wt.UINT
+user32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
+user32.GetMessageW.restype = wt.BOOL
+user32.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
+user32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
+user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.MapVirtualKeyW.argtypes = [wt.UINT, wt.UINT]
+user32.MapVirtualKeyW.restype = wt.UINT
+kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wt.HMODULE
+kernel32.GetCurrentThreadId.restype = wt.DWORD
+
+
+# ---- screen capture / clipboard / monitors / idle ----
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+SRCCOPY, CAPTUREBLT = 0x00CC0020, 0x40000000
+CF_DIB, GMEM_MOVEABLE = 8, 0x0002
+ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x1, 0x2
+
+
+class RECT(ctypes.Structure):
+    _fields_ = [("left", wt.LONG), ("top", wt.LONG), ("right", wt.LONG), ("bottom", wt.LONG)]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", RECT), ("rcWork", RECT), ("dwFlags", wt.DWORD)]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG), ("biPlanes", wt.WORD),
+                ("biBitCount", wt.WORD), ("biCompression", wt.DWORD), ("biSizeImage", wt.DWORD),
+                ("biXPelsPerMeter", wt.LONG), ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD),
+                ("biClrImportant", wt.DWORD)]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wt.DWORD * 3)]
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.UINT), ("dwTime", wt.DWORD)]
+
+
+MONITORENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HMONITOR, wt.HDC, ctypes.POINTER(RECT), wt.LPARAM)
+user32.EnumDisplayMonitors.argtypes = [wt.HDC, ctypes.POINTER(RECT), MONITORENUMPROC, wt.LPARAM]
+user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(MONITORINFO)]
+user32.GetDC.argtypes = [wt.HWND]
+user32.GetDC.restype = wt.HDC
+user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+user32.OpenClipboard.argtypes = [wt.HWND]
+user32.EmptyClipboard.argtypes = []
+user32.CloseClipboard.argtypes = []
+user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
+user32.SetClipboardData.restype = wt.HANDLE
+user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+gdi32.CreateCompatibleDC.restype = wt.HDC
+gdi32.CreateCompatibleBitmap.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.CreateCompatibleBitmap.restype = wt.HBITMAP
+gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+gdi32.SelectObject.restype = wt.HGDIOBJ
+gdi32.BitBlt.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                         wt.HDC, ctypes.c_int, ctypes.c_int, wt.DWORD]
+gdi32.GetDIBits.argtypes = [wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT, ctypes.c_void_p,
+                            ctypes.POINTER(BITMAPINFO), wt.UINT]
+gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
+gdi32.DeleteDC.argtypes = [wt.HDC]
+kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
+kernel32.GlobalAlloc.restype = wt.HGLOBAL
+kernel32.GlobalLock.argtypes = [wt.HGLOBAL]
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalUnlock.argtypes = [wt.HGLOBAL]
+kernel32.GlobalFree.argtypes = [wt.HGLOBAL]
+kernel32.GetTickCount.restype = wt.DWORD
+kernel32.SetThreadExecutionState.argtypes = [wt.DWORD]
+kernel32.SetThreadExecutionState.restype = wt.DWORD
+
+
+def virtual_screen():
+    return (user32.GetSystemMetrics(SM_XVIRTUALSCREEN), user32.GetSystemMetrics(SM_YVIRTUALSCREEN),
+            user32.GetSystemMetrics(SM_CXVIRTUALSCREEN), user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+
+
+def list_monitors():
+    """[(x, y, w, h, is_primary)], primary first, then left to right."""
+    mons = []
+
+    def cb(hmon, hdc, prect, lparam):
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        user32.GetMonitorInfoW(hmon, ctypes.byref(mi))
+        r = mi.rcMonitor
+        mons.append((r.left, r.top, r.right - r.left, r.bottom - r.top, bool(mi.dwFlags & 1)))
+        return True
+
+    user32.EnumDisplayMonitors(None, None, MONITORENUMPROC(cb), 0)
+    mons.sort(key=lambda m: (not m[4], m[0], m[1]))
+    return mons
+
+
+def grab_screen(x, y, w, h):
+    """Capture a screen rectangle. Returns top-down BGRA bytes."""
+    sdc = user32.GetDC(None)
+    mdc = gdi32.CreateCompatibleDC(sdc)
+    bmp = gdi32.CreateCompatibleBitmap(sdc, w, h)
+    old = gdi32.SelectObject(mdc, bmp)
+    try:
+        gdi32.BitBlt(mdc, 0, 0, w, h, sdc, x, y, SRCCOPY | CAPTUREBLT)
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h  # top-down
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        buf = ctypes.create_string_buffer(w * h * 4)
+        gdi32.GetDIBits(mdc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
+        return buf.raw
+    finally:
+        gdi32.SelectObject(mdc, old)
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(mdc)
+        user32.ReleaseDC(None, sdc)
+
+
+def encode_png(w, h, bgra):
+    rgb = bytearray(w * h * 3)
+    rgb[0::3] = bgra[2::4]
+    rgb[1::3] = bgra[1::4]
+    rgb[2::3] = bgra[0::4]
+    stride = w * 3
+    raw = b"".join(b"\x00" + rgb[i * stride:(i + 1) * stride] for i in range(h))
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def copy_image_to_clipboard(hwnd, w, h, bgra):
+    """Put the image on the clipboard as a 24-bit DIB (pastes into Paint, Office, Discord, Teams...)."""
+    bgr = bytearray(w * h * 3)
+    bgr[0::3] = bgra[0::4]
+    bgr[1::3] = bgra[1::4]
+    bgr[2::3] = bgra[2::4]
+    stride = w * 3
+    pad = b"\x00" * ((4 - stride % 4) % 4)
+    pix = b"".join(bytes(bgr[i * stride:(i + 1) * stride]) + pad for i in range(h - 1, -1, -1))
+    hdr = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, h, 1, 24, 0, len(pix), 2835, 2835, 0, 0)
+    data = bytes(hdr) + pix
+    hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+    if not hmem:
+        raise OSError("GlobalAlloc failed")
+    p = kernel32.GlobalLock(hmem)
+    ctypes.memmove(p, data, len(data))
+    kernel32.GlobalUnlock(hmem)
+    for _ in range(20):
+        if user32.OpenClipboard(hwnd):
+            break
+        time.sleep(0.05)
+    else:
+        kernel32.GlobalFree(hmem)
+        raise OSError("clipboard is busy")
+    try:
+        user32.EmptyClipboard()
+        if not user32.SetClipboardData(CF_DIB, hmem):
+            kernel32.GlobalFree(hmem)
+            raise OSError("SetClipboardData failed")
+    finally:
+        user32.CloseClipboard()
+
+
+def idle_ms():
+    li = LASTINPUTINFO()
+    li.cbSize = ctypes.sizeof(LASTINPUTINFO)
+    user32.GetLastInputInfo(ctypes.byref(li))
+    return (kernel32.GetTickCount() - li.dwTime) & 0xFFFFFFFF
+
+
+def get_cursor():
+    p = POINT()
+    user32.GetCursorPos(ctypes.byref(p))
+    return p.x, p.y
+
+
+def set_cursor(x, y):
+    user32.SetCursorPos(int(x), int(y))
+
+
+def _send(*inputs):
+    arr = (INPUT * len(inputs))(*inputs)
+    user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+
+
+def _mouse_input(flags, dx=0, dy=0, data=0):
+    i = INPUT(type=INPUT_MOUSE)
+    i.mi = MOUSEINPUT(dx, dy, data & 0xFFFFFFFF, flags, 0, MAGIC)
+    return i
+
+
+EXTENDED_VKS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E,
+                0x6F, 0x90, 0xA3, 0xA5, 0x5B, 0x5C}
+
+
+def _key_input(vk, up=False):
+    flags = KEYEVENTF_KEYUP if up else 0
+    if vk in EXTENDED_VKS:
+        flags |= KEYEVENTF_EXTENDEDKEY
+    i = INPUT(type=INPUT_KEYBOARD)
+    i.ki = KEYBDINPUT(vk, user32.MapVirtualKeyW(vk, 0), flags, 0, MAGIC)
+    return i
+
+
+def mouse_down(button):
+    _send(_mouse_input(BUTTONS[button][0]))
+
+
+def mouse_up(button):
+    _send(_mouse_input(BUTTONS[button][1]))
+
+
+def mouse_click(button):
+    d, u = BUTTONS[button]
+    _send(_mouse_input(d), _mouse_input(u))
+
+
+def mouse_rel_move(dx, dy):
+    _send(_mouse_input(MOUSEEVENTF_MOVE, dx, dy))
+
+
+def mouse_scroll(notches):
+    _send(_mouse_input(MOUSEEVENTF_WHEEL, data=int(notches) * 120))
+
+
+def key_down(vk):
+    _send(_key_input(vk))
+
+
+def key_up(vk):
+    _send(_key_input(vk, up=True))
+
+
+def in_failsafe_corner():
+    x, y = get_cursor()
+    return x <= 1 and y <= 1
+
+
+def beep(on):
+    def _b():
+        try:
+            winsound.Beep(1100 if on else 550, 70)
+        except Exception:
+            pass
+    threading.Thread(target=_b, daemon=True).start()
+
+
+def precise_wait(target, stop_evt):
+    """Sleep until perf_counter() >= target. Returns False if stop_evt fired first.
+    Coarse sleep for most of the gap, then a short GIL-friendly spin for ms accuracy."""
+    while True:
+        if stop_evt.is_set():
+            return False
+        rem = target - time.perf_counter()
+        if rem <= 0:
+            return True
+        if rem > 0.002:
+            time.sleep(min(rem - 0.0015, 0.05))
+        else:
+            time.sleep(0)
+
+
+# --------------------------------------------------------------------------------------
+# Key names
+# --------------------------------------------------------------------------------------
+VK = {}
+for _i in range(1, 25):
+    VK[f"F{_i}"] = 0x6F + _i
+for _c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
+    VK[_c] = ord(_c)
+for _i in range(10):
+    VK[f"NUM{_i}"] = 0x60 + _i
+VK.update({
+    "SPACE": 0x20, "ENTER": 0x0D, "TAB": 0x09, "ESC": 0x1B, "BACKSPACE": 0x08,
+    "SHIFT": 0x10, "CTRL": 0x11, "ALT": 0x12, "CAPSLOCK": 0x14, "PAUSE": 0x13,
+    "LSHIFT": 0xA0, "RSHIFT": 0xA1, "LCTRL": 0xA2, "RCTRL": 0xA3, "LALT": 0xA4, "RALT": 0xA5,
+    "SCROLLLOCK": 0x91, "NUMLOCK": 0x90, "INSERT": 0x2D, "DELETE": 0x2E, "HOME": 0x24,
+    "END": 0x23, "PAGEUP": 0x21, "PAGEDOWN": 0x22, "LEFT": 0x25, "UP": 0x26, "RIGHT": 0x27,
+    "DOWN": 0x28, "PRINTSCREEN": 0x2C, "NUM*": 0x6A, "NUM+": 0x6B, "NUM-": 0x6D,
+    "NUM.": 0x6E, "NUM/": 0x6F, "`": 0xC0, "-": 0xBD, "=": 0xBB, "[": 0xDB, "]": 0xDD,
+    "\\": 0xDC, ";": 0xBA, "'": 0xDE, ",": 0xBC, ".": 0xBE, "/": 0xBF,
+})
+VK_NAME = {}
+for _k, _v in VK.items():
+    VK_NAME.setdefault(_v, _k)
+KEY_ALIASES = {"RETURN": "ENTER", "ESCAPE": "ESC", "CONTROL": "CTRL", "PGUP": "PAGEUP",
+               "PGDN": "PAGEDOWN", "DEL": "DELETE", "INS": "INSERT", "SPACEBAR": "SPACE"}
+
+
+def vk_name(vk):
+    return VK_NAME.get(vk, f"VK{vk:02X}")
+
+
+def parse_key(text):
+    s = str(text).strip().upper()
+    s = KEY_ALIASES.get(s, s)
+    if s in VK:
+        return VK[s]
+    if s.startswith("VK") and len(s) > 2:
+        return int(s[2:], 16)
+    raise ValueError(f"Unknown key: {text!r}")
+
+
+# --------------------------------------------------------------------------------------
+# Global hooks (keyboard for hotkeys, mouse for inversion) on their own message-loop thread
+# --------------------------------------------------------------------------------------
+class InputHooks(threading.Thread):
+    def __init__(self, on_key):
+        super().__init__(daemon=True, name="hooks")
+        self.on_key = on_key
+        self.tid = None
+        self.ready = threading.Event()
+        self.kb_hook = None
+        self.ms_hook = None
+        self.down = set()
+        # inversion settings (read inside the mouse hook)
+        self.invert_x = False
+        self.invert_y = True
+        self.recenter = False
+        self._kb_proc = HOOKPROC(self._kb)
+        self._ms_proc = HOOKPROC(self._ms)
+        self.hmod = kernel32.GetModuleHandleW(None)
+
+    # keyboard: report fresh key-downs (auto-repeat filtered), never swallow keys
+    def _kb(self, code, wparam, lparam):
+        if code == 0:
+            info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+            vk = info.vkCode
+            if not (info.flags & LLKHF_INJECTED):
+                if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                    if vk not in self.down:
+                        self.down.add(vk)
+                        try:
+                            self.on_key(vk)
+                        except Exception:
+                            pass
+                elif wparam in (WM_KEYUP, WM_SYSKEYUP):
+                    self.down.discard(vk)
+        return user32.CallNextHookEx(None, code, wparam, lparam)
+
+    # mouse: swallow real movement and re-inject it with the chosen axis flipped
+    def _ms(self, code, wparam, lparam):
+        if code == 0 and wparam == WM_MOUSEMOVE:
+            info = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+            if info.dwExtraInfo != MAGIC and not (info.flags & LLMHF_INJECTED):
+                cx, cy = get_cursor()
+                dx = info.pt.x - cx
+                dy = info.pt.y - cy
+                if self.invert_x:
+                    dx = -dx
+                if self.invert_y:
+                    dy = -dy
+                if dx or dy:
+                    mouse_rel_move(dx, dy)
+                if self.recenter:
+                    vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+                    vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+                    vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+                    vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+                    m = 80
+                    if cx < vx + m or cy < vy + m or cx > vx + vw - m or cy > vy + vh - m:
+                        set_cursor(user32.GetSystemMetrics(SM_CXSCREEN) // 2,
+                                   user32.GetSystemMetrics(SM_CYSCREEN) // 2)
+                return 1  # block the original (un-inverted) movement
+        return user32.CallNextHookEx(None, code, wparam, lparam)
+
+    def _set_mouse_hook(self, on):
+        if on and not self.ms_hook:
+            self.ms_hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._ms_proc, self.hmod, 0)
+        elif not on and self.ms_hook:
+            user32.UnhookWindowsHookEx(self.ms_hook)
+            self.ms_hook = None
+
+    def run(self):
+        self.tid = kernel32.GetCurrentThreadId()
+        self.kb_hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kb_proc, self.hmod, 0)
+        msg = wt.MSG()
+        # make sure the thread has a message queue before anyone posts to it
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        self.ready.set()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == MSG_SET_MOUSE_HOOK:
+                self._set_mouse_hook(bool(msg.wParam))
+                continue
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        self._set_mouse_hook(False)
+        if self.kb_hook:
+            user32.UnhookWindowsHookEx(self.kb_hook)
+
+    def set_inversion(self, on):
+        """Mouse hook is only installed while inversion is on (zero overhead otherwise)."""
+        self.ready.wait(2)
+        user32.PostThreadMessageW(self.tid, MSG_SET_MOUSE_HOOK, 1 if on else 0, 0)
+
+    def stop(self):
+        if self.tid:
+            user32.PostThreadMessageW(self.tid, WM_QUIT, 0, 0)
+
+
+# --------------------------------------------------------------------------------------
+# Click engines (run on worker threads, never touch Tk)
+# --------------------------------------------------------------------------------------
+def do_click(button, double, hold_ms, stop_evt):
+    for _ in range(2 if double else 1):
+        if hold_ms > 0:
+            mouse_down(button)
+            precise_wait(time.perf_counter() + hold_ms / 1000.0, threading.Event())
+            mouse_up(button)
+        else:
+            mouse_click(button)
+
+
+class Worker:
+    """One background job at a time (autoclicker or macro)."""
+
+    def __init__(self):
+        self.stop_evt = threading.Event()
+        self.thread = None
+        self.kind = None
+        self.status = {}
+
+    @property
+    def running(self):
+        return self.thread is not None and self.thread.is_alive()
+
+    def start(self, kind, target, *args):
+        self.stop()
+        self.stop_evt = threading.Event()
+        self.kind = kind
+        self.status = {"clicks": 0, "msg": "", "started": time.perf_counter()}
+        self.thread = threading.Thread(target=self._wrap, args=(target, self.stop_evt, self.status) + args,
+                                       daemon=True, name=kind)
+        self.thread.start()
+
+    @staticmethod
+    def _wrap(target, stop_evt, status, *args):
+        try:
+            target(stop_evt, status, *args)
+        except Exception as e:  # surface errors in the status bar instead of dying silently
+            status["msg"] = f"Error: {e}"
+
+    def stop(self):
+        self.stop_evt.set()
+        if self.thread is not None and self.thread is not threading.current_thread():
+            self.thread.join(timeout=1.0)
+
+
+def run_clicker(stop, st, cfg):
+    n = 0
+    nxt = time.perf_counter()
+    jitter = cfg["jitter"]
+    while not stop.is_set():
+        if cfg["failsafe"] and in_failsafe_corner():
+            st["msg"] = "Failsafe: cursor hit the top-left corner"
+            return
+        if cfg["fixed"]:
+            set_cursor(cfg["x"], cfg["y"])
+        do_click(cfg["button"], cfg["double"], cfg["hold"], stop)
+        n += 1
+        st["clicks"] = n
+        if cfg["limit"] and n >= cfg["limit"]:
+            st["msg"] = f"Done: {n} clicks"
+            return
+        iv = cfg["interval"] + (random.uniform(-jitter, jitter) if jitter else 0)
+        nxt += max(1.0, iv) / 1000.0
+        now = time.perf_counter()
+        if nxt < now:  # fell behind: don't burst to catch up
+            nxt = now
+        if not precise_wait(nxt, stop):
+            return
+
+
+def run_macro(stop, st, steps, repeats, failsafe):
+    """Execute macro steps. repeats=0 means loop forever."""
+    total = 0
+    run = 0
+    while not stop.is_set() and (repeats == 0 or run < repeats):
+        run += 1
+        pc = 0
+        loop_counts = {}
+        while pc < len(steps):
+            if stop.is_set():
+                return
+            s = steps[pc]
+            t = s["type"]
+            st["step"] = f"run {run}{'' if repeats == 0 else '/' + str(repeats)} · step {pc + 1}/{len(steps)}"
+            if t in ("click", "key", "scroll"):
+                count = max(1, int(s.get("count", 1)))
+                interval = max(1, int(s.get("interval", 15))) / 1000.0
+                if t == "click" and not s.get("use_current"):
+                    set_cursor(s["x"], s["y"])
+                vk = parse_key(s["key"]) if t == "key" else None
+                nxt = time.perf_counter()
+                for i in range(count):
+                    if failsafe and in_failsafe_corner():
+                        st["msg"] = "Failsafe: cursor hit the top-left corner"
+                        stop.set()
+                        return
+                    if t == "click":
+                        if not s.get("use_current"):
+                            set_cursor(s["x"], s["y"])
+                        do_click(s.get("button", "Left"), s.get("double", False), 0, stop)
+                        total += 1
+                        st["clicks"] = total
+                    elif t == "key":
+                        key_down(vk)
+                        hold = max(0, int(s.get("hold", 30))) / 1000.0
+                        precise_wait(time.perf_counter() + hold, stop)
+                        key_up(vk)
+                    else:
+                        mouse_scroll(int(s.get("amount", 1)))
+                    st["step"] = (f"run {run}{'' if repeats == 0 else '/' + str(repeats)} · "
+                                  f"step {pc + 1}/{len(steps)} · {i + 1}/{count}")
+                    nxt += interval
+                    now = time.perf_counter()
+                    if nxt < now:
+                        nxt = now
+                    if not precise_wait(nxt, stop):
+                        return
+                pc += 1
+            elif t == "move":
+                set_cursor(s["x"], s["y"])
+                pc += 1
+            elif t == "wait":
+                if not precise_wait(time.perf_counter() + max(0, int(s["ms"])) / 1000.0, stop):
+                    return
+                pc += 1
+            elif t == "loop":
+                target = int(s["to_step"]) - 1
+                times = max(1, int(s["times"]))
+                if not (0 <= target <= pc):
+                    raise ValueError(f"Step {pc + 1}: loop target {target + 1} must be between 1 and {pc + 1}")
+                done = loop_counts.get(pc, 1)
+                if done < times:
+                    loop_counts[pc] = done + 1
+                    # reset any inner loops inside the block we are jumping back over
+                    for k in [k for k in loop_counts if target <= k < pc]:
+                        del loop_counts[k]
+                    pc = target
+                else:
+                    loop_counts.pop(pc, None)
+                    pc += 1
+            else:
+                pc += 1
+    st["msg"] = f"Macro finished ({total} clicks)"
+
+
+# --------------------------------------------------------------------------------------
+# Macro step definitions
+# --------------------------------------------------------------------------------------
+STEP_TYPES = ["click", "move", "wait", "key", "scroll", "loop"]
+STEP_LABELS = {"click": "Click", "move": "Move", "wait": "Wait", "key": "Key press",
+               "scroll": "Scroll", "loop": "Loop back"}
+STEP_DEFAULTS = {
+    "click": {"x": 0, "y": 0, "use_current": False, "button": "Left", "double": False, "count": 1, "interval": 15},
+    "move": {"x": 0, "y": 0},
+    "wait": {"ms": 500},
+    "key": {"key": "SPACE", "count": 1, "interval": 50, "hold": 30},
+    "scroll": {"amount": -1, "count": 1, "interval": 50},
+    "loop": {"to_step": 1, "times": 2},
+}
+STEP_FIELDS = {
+    "click": [("x", "X", "int"), ("y", "Y", "int"),
+              ("use_current", "Click wherever the cursor is (ignore X/Y)", "bool"),
+              ("button", "Button", "choice:Left,Right,Middle"), ("double", "Double-click", "bool"),
+              ("count", "Number of clicks", "int"), ("interval", "Delay between clicks (ms)", "int")],
+    "move": [("x", "X", "int"), ("y", "Y", "int")],
+    "wait": [("ms", "Wait (ms)", "int")],
+    "key": [("key", "Key (E, SPACE, F5, ENTER, NUM1...)", "str"), ("count", "Presses", "int"),
+            ("interval", "Delay between presses (ms)", "int"), ("hold", "Hold each press (ms)", "int")],
+    "scroll": [("amount", "Notches (+ up, - down)", "int"), ("count", "Repeat", "int"),
+               ("interval", "Delay between (ms)", "int")],
+    "loop": [("to_step", "Jump back to step #", "int"), ("times", "Run that block N times total", "int")],
+}
+
+
+def describe_step(s):
+    t = s["type"]
+    if t == "click":
+        where = "cursor" if s.get("use_current") else f"({s['x']}, {s['y']})"
+        kind = s.get("button", "Left") + (" double" if s.get("double") else "")
+        return f"{kind}-click ×{s['count']} at {where}, every {s['interval']} ms"
+    if t == "move":
+        return f"Move cursor to ({s['x']}, {s['y']})"
+    if t == "wait":
+        return f"Wait {s['ms']} ms"
+    if t == "key":
+        return f"Press {s['key']} ×{s['count']}, every {s['interval']} ms"
+    if t == "scroll":
+        d = "up" if int(s["amount"]) > 0 else "down"
+        return f"Scroll {d} {abs(int(s['amount']))} ×{s['count']}, every {s['interval']} ms"
+    if t == "loop":
+        return f"Loop back to step {s['to_step']} — run block {s['times']}× total"
+    return str(s)
+
+
+# --------------------------------------------------------------------------------------
+# Settings
+# --------------------------------------------------------------------------------------
+# Portable: everything lives next to ClunkyClicker.exe (or the .pyw when run from source).
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+CONFIG_DIR = APP_DIR
+CONFIG_FILE = os.path.join(CONFIG_DIR, "settings.json")
+
+DEFAULTS = {
+    "interval": 15, "jitter": 0, "button": "Left", "click_type": "Single", "hold": 0,
+    "repeat_mode": "forever", "repeat_count": 1000,
+    "pos_mode": "current", "fixed_x": 0, "fixed_y": 0,
+    "hk_clicker": "F6", "hk_invert": "F7", "hk_macro": "F8", "hk_capture": "F9",
+    "invert_y": True, "invert_x": False, "recenter": False,
+    "failsafe": True, "beep": True, "topmost": False,
+    "macro": [], "macro_repeat": 0,
+    "cap_button": "Left", "cap_count": 1, "cap_interval": 15,
+    "awake": False, "awake_minutes": 5, "awake_method": "Mouse wiggle (1 px and back)",
+    "hk_shot": "SCROLLLOCK", "shot_mode": "Select area", "shot_save": True, "shot_clip": True,
+    "shot_dir": os.path.join(APP_DIR, "screenshots"), "shot_hide": True,
+    "close_to_tray": True, "tray_hint_shown": False,
+}
+
+HOTKEY_KEYS = ["hk_clicker", "hk_invert", "hk_macro", "hk_capture", "hk_shot"]
+AWAKE_METHODS = ["Mouse wiggle (1 px and back)", "F15 key (types nothing)"]
+
+
+# --------------------------------------------------------------------------------------
+# Lifetime click stats (raw input), tray icon, single instance, start with Windows
+# --------------------------------------------------------------------------------------
+import winreg  # noqa: E402
+
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+WM_NULL, WM_DESTROY, WM_ENDSESSION, WM_INPUT, WM_CLOSE = 0x0000, 0x0002, 0x0016, 0x00FF, 0x0010
+WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_RBUTTONUP = 0x0202, 0x0203, 0x0205
+WM_TRAY = WM_APP + 2
+RID_INPUT, RIM_TYPEMOUSE, RIDEV_INPUTSINK = 0x10000003, 0, 0x00000100
+NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
+NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 0x1, 0x2, 0x4, 0x10
+MF_STRING, MF_CHECKED, MF_SEPARATOR = 0x0, 0x8, 0x800
+TPM_RIGHTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD = 0x2, 0x80, 0x100
+IMAGE_ICON, LR_LOADFROMFILE, LR_DEFAULTSIZE = 1, 0x10, 0x40
+SM_CXSMICON = 49
+ERROR_ALREADY_EXISTS = 183
+HIDDEN_CLASS = "ClunkyClickerHiddenWindow"
+
+# raw mouse button-down flags -> button name
+RAW_DOWN = ((0x0001, "left"), (0x0004, "right"), (0x0010, "middle"), (0x0040, "x1"), (0x0100, "x2"))
+
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [("cbSize", wt.UINT), ("style", wt.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int), ("hInstance", wt.HINSTANCE), ("hIcon", wt.HICON),
+                ("hCursor", wt.HANDLE), ("hbrBackground", wt.HBRUSH), ("lpszMenuName", wt.LPCWSTR),
+                ("lpszClassName", wt.LPCWSTR), ("hIconSm", wt.HICON)]
+
+
+class RAWINPUTDEVICE(ctypes.Structure):
+    _fields_ = [("usUsagePage", wt.USHORT), ("usUsage", wt.USHORT), ("dwFlags", wt.DWORD), ("hwndTarget", wt.HWND)]
+
+
+class RAWINPUTHEADER(ctypes.Structure):
+    _fields_ = [("dwType", wt.DWORD), ("dwSize", wt.DWORD), ("hDevice", wt.HANDLE), ("wParam", wt.WPARAM)]
+
+
+class RAWMOUSE(ctypes.Structure):
+    _fields_ = [("usFlags", wt.USHORT), ("_pad", wt.USHORT), ("usButtonFlags", wt.USHORT),
+                ("usButtonData", wt.USHORT), ("ulRawButtons", wt.ULONG), ("lLastX", wt.LONG),
+                ("lLastY", wt.LONG), ("ulExtraInformation", wt.ULONG)]
+
+
+class RAWINPUT(ctypes.Structure):
+    _fields_ = [("header", RAWINPUTHEADER), ("mouse", RAWMOUSE), ("_spare", ctypes.c_byte * 32)]
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("hWnd", wt.HWND), ("uID", wt.UINT), ("uFlags", wt.UINT),
+                ("uCallbackMessage", wt.UINT), ("hIcon", wt.HICON), ("szTip", wt.WCHAR * 128),
+                ("dwState", wt.DWORD), ("dwStateMask", wt.DWORD), ("szInfo", wt.WCHAR * 256),
+                ("uVersion", wt.UINT), ("szInfoTitle", wt.WCHAR * 64), ("dwInfoFlags", wt.DWORD),
+                ("guidItem", ctypes.c_ubyte * 16), ("hBalloonIcon", wt.HICON)]
+
+
+user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.DefWindowProcW.restype = LRESULT
+user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+user32.RegisterClassExW.restype = wt.ATOM
+user32.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+user32.CreateWindowExW.restype = wt.HWND
+user32.DestroyWindow.argtypes = [wt.HWND]
+user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
+user32.FindWindowW.restype = wt.HWND
+user32.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
+user32.RegisterWindowMessageW.restype = wt.UINT
+user32.RegisterRawInputDevices.argtypes = [ctypes.POINTER(RAWINPUTDEVICE), wt.UINT, wt.UINT]
+user32.GetRawInputData.argtypes = [wt.HANDLE, wt.UINT, ctypes.c_void_p, ctypes.POINTER(wt.UINT), wt.UINT]
+user32.GetRawInputData.restype = wt.UINT
+user32.CreatePopupMenu.restype = wt.HMENU
+user32.AppendMenuW.argtypes = [wt.HMENU, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
+user32.TrackPopupMenu.argtypes = [wt.HMENU, wt.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.HWND, ctypes.c_void_p]
+user32.TrackPopupMenu.restype = ctypes.c_int
+user32.DestroyMenu.argtypes = [wt.HMENU]
+user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.LoadImageW.argtypes = [wt.HINSTANCE, wt.LPCWSTR, wt.UINT, ctypes.c_int, ctypes.c_int, wt.UINT]
+user32.LoadImageW.restype = wt.HANDLE
+user32.LoadIconW.argtypes = [wt.HINSTANCE, ctypes.c_void_p]
+user32.LoadIconW.restype = wt.HICON
+shell32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+shell32.Shell_NotifyIconW.restype = wt.BOOL
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+kernel32.CreateMutexW.restype = wt.HANDLE
+
+
+def resource_path(name):
+    """A file bundled into the exe (PyInstaller --add-data) or sitting beside the script."""
+    base = getattr(sys, "_MEIPASS", APP_DIR)
+    p = os.path.join(base, name)
+    return p if os.path.exists(p) else os.path.join(APP_DIR, name)
+
+
+ICON_FILE = "clunkyclicker.ico"
+
+
+class ClickStats:
+    """Lifetime click counts, persisted to stats.json beside the app.
+    physical = from a real mouse; clunky = sent by ClunkyClicker; other = sent by some other program."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.dirty = False
+        self.session = {"physical": 0, "clunky": 0, "other": 0}
+        self.data = self._fresh()
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            for k, v in self._fresh().items():
+                if isinstance(v, dict):
+                    v.update(loaded.get(k, {}))
+                    loaded[k] = v
+                else:
+                    loaded.setdefault(k, v)
+            self.data = loaded
+        except Exception:
+            pass
+
+    @staticmethod
+    def _fresh():
+        return {"since": time.strftime("%Y-%m-%d"), "physical": 0, "clunky": 0, "other": 0,
+                "buttons": {"left": 0, "right": 0, "middle": 0, "x1": 0, "x2": 0}, "days": {}}
+
+    def add(self, kind, button, n=1):
+        today = time.strftime("%Y-%m-%d")
+        idx = {"physical": 0, "clunky": 1, "other": 2}[kind]
+        with self.lock:
+            d = self.data
+            day = d["days"].get(today)
+            if day is None:
+                day = d["days"][today] = [0, 0, 0]
+            day[idx] += n
+            d[kind] += n
+            if kind == "physical":
+                d["buttons"][button] = d["buttons"].get(button, 0) + n
+            self.session[kind] += n
+            self.dirty = True
+
+    def snapshot(self):
+        with self.lock:
+            d = self.data
+            today = d["days"].get(time.strftime("%Y-%m-%d"), [0, 0, 0])
+            best = max(d["days"].items(), key=lambda kv: sum(kv[1]), default=(None, [0, 0, 0]))
+            return {"total": d["physical"] + d["clunky"] + d["other"], "physical": d["physical"],
+                    "virtual": d["clunky"] + d["other"], "clunky": d["clunky"], "other": d["other"],
+                    "today": sum(today), "today_physical": today[0], "since": d["since"],
+                    "buttons": dict(d["buttons"]), "best_day": best[0], "best_total": sum(best[1]),
+                    "session": sum(self.session.values())}
+
+    def save(self, force=False):
+        with self.lock:
+            if not (self.dirty or force):
+                return
+            text = json.dumps(self.data, indent=1)
+            self.dirty = False
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(tmp, self.path)
+        except Exception:
+            self.dirty = True
+
+    def reset(self):
+        with self.lock:
+            self.data = self._fresh()
+            self.session = {"physical": 0, "clunky": 0, "other": 0}
+            self.dirty = True
+        self.save(force=True)
+
+
+class TrayCounter(threading.Thread):
+    """Hidden window on its own thread: counts every mouse click system-wide via Raw Input
+    (async, so it never adds input lag) and owns the system-tray icon and its menu."""
+
+    MENU_SHOW, MENU_CLICKER, MENU_INVERT, MENU_AWAKE, MENU_EXIT = 1, 2, 3, 4, 9
+
+    def __init__(self, stats, post):
+        super().__init__(daemon=True, name="tray")
+        self.stats = stats
+        self.post = post  # callable(kind, payload) -> App event queue
+        self.hwnd = None
+        self.tid = None
+        self.ready = threading.Event()
+        self.state = {"clicker": False, "invert": False, "awake": False}
+        self.tip = APP
+        self.icon_ok = False
+        self._wndproc = WNDPROC(self._proc)
+        self._buf = RAWINPUT()
+        self._bufsize = wt.UINT(ctypes.sizeof(RAWINPUT))
+        self._hdr = ctypes.sizeof(RAWINPUTHEADER)
+        self.msg_taskbar = user32.RegisterWindowMessageW("TaskbarCreated")
+        self.msg_show = user32.RegisterWindowMessageW("ClunkyClicker.ShowWindow")
+        self.hicon = None
+
+    # ---- tray icon ----
+    def _nid(self, flags):
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = self.hwnd
+        nid.uID = 1
+        nid.uFlags = flags
+        nid.uCallbackMessage = WM_TRAY
+        nid.hIcon = self.hicon
+        nid.szTip = self.tip[:127]
+        return nid
+
+    def _add_icon(self):
+        self.icon_ok = bool(shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid(NIF_MESSAGE | NIF_ICON | NIF_TIP))))
+
+    def set_tip(self, text):
+        self.tip = text
+        if self.hwnd and self.icon_ok:
+            shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._nid(NIF_TIP)))
+
+    def balloon(self, title, text):
+        if self.hwnd and self.icon_ok:
+            nid = self._nid(NIF_INFO)
+            nid.szInfoTitle = title[:63]
+            nid.szInfo = text[:255]
+            nid.dwInfoFlags = 0x1  # NIIF_INFO
+            shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+
+    def _menu(self):
+        m = user32.CreatePopupMenu()
+        chk = lambda on: MF_CHECKED if on else 0
+        user32.AppendMenuW(m, MF_STRING, self.MENU_SHOW, "Show ClunkyClicker")
+        user32.AppendMenuW(m, MF_SEPARATOR, 0, None)
+        user32.AppendMenuW(m, MF_STRING | chk(self.state["clicker"]), self.MENU_CLICKER, "Autoclicker running")
+        user32.AppendMenuW(m, MF_STRING | chk(self.state["invert"]), self.MENU_INVERT, "Invert mouse")
+        user32.AppendMenuW(m, MF_STRING | chk(self.state["awake"]), self.MENU_AWAKE, "Keep awake")
+        user32.AppendMenuW(m, MF_SEPARATOR, 0, None)
+        user32.AppendMenuW(m, MF_STRING, self.MENU_EXIT, "Exit")
+        x, y = get_cursor()
+        user32.SetForegroundWindow(self.hwnd)
+        cmd = user32.TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD, x, y, 0, self.hwnd, None)
+        user32.PostMessageW(self.hwnd, WM_NULL, 0, 0)
+        user32.DestroyMenu(m)
+        actions = {self.MENU_SHOW: "show", self.MENU_CLICKER: "toggle_clicker", self.MENU_INVERT: "toggle_invert",
+                   self.MENU_AWAKE: "toggle_awake", self.MENU_EXIT: "exit"}
+        if cmd in actions:
+            self.post(actions[cmd], None)
+
+    # ---- window procedure ----
+    def _proc(self, hwnd, msg, wparam, lparam):
+        try:
+            if msg == WM_INPUT:
+                size = wt.UINT(ctypes.sizeof(RAWINPUT))
+                got = user32.GetRawInputData(lparam, RID_INPUT, ctypes.byref(self._buf), ctypes.byref(size), self._hdr)
+                if got != 0xFFFFFFFF and self._buf.header.dwType == RIM_TYPEMOUSE:
+                    flags = self._buf.mouse.usButtonFlags
+                    if flags:
+                        for bit, name in RAW_DOWN:
+                            if flags & bit:
+                                if self._buf.mouse.ulExtraInformation == (MAGIC & 0xFFFFFFFF):
+                                    kind = "clunky"
+                                elif not self._buf.header.hDevice:
+                                    kind = "other"
+                                else:
+                                    kind = "physical"
+                                self.stats.add(kind, name)
+            elif msg == WM_TRAY:
+                ev = lparam & 0xFFFF
+                if ev in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
+                    self.post("show", None)
+                elif ev == WM_RBUTTONUP:
+                    self._menu()
+                return 0
+            elif msg == self.msg_show:
+                self.post("show", None)
+                return 0
+            elif msg == self.msg_taskbar:  # Explorer restarted: put the icon back
+                self._add_icon()
+            elif msg == WM_ENDSESSION and wparam:
+                self.stats.save()
+        except Exception:
+            pass
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def run(self):
+        self.tid = kernel32.GetCurrentThreadId()
+        hinst = kernel32.GetModuleHandleW(None)
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.lpfnWndProc = self._wndproc
+        wc.hInstance = hinst
+        wc.lpszClassName = HIDDEN_CLASS
+        user32.RegisterClassExW(ctypes.byref(wc))
+        self.hwnd = user32.CreateWindowExW(0, HIDDEN_CLASS, APP, 0, 0, 0, 0, 0, None, None, hinst, None)
+        rid = RAWINPUTDEVICE(0x01, 0x02, RIDEV_INPUTSINK, self.hwnd)  # generic desktop / mouse
+        self.raw_ok = bool(user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE)))
+        size = user32.GetSystemMetrics(SM_CXSMICON) or 16
+        ico = resource_path(ICON_FILE)
+        self.hicon = user32.LoadImageW(None, ico, IMAGE_ICON, size, size, LR_LOADFROMFILE) if os.path.exists(ico) else None
+        if not self.hicon:
+            self.hicon = user32.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION
+        self._add_icon()
+        self.ready.set()
+        msg = wt.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        if self.icon_ok:
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid(0)))
+        user32.DestroyWindow(self.hwnd)
+
+    def stop(self):
+        if self.tid:
+            if self.icon_ok:
+                shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid(0)))
+                self.icon_ok = False
+            user32.PostThreadMessageW(self.tid, WM_QUIT, 0, 0)
+
+
+_instance_mutex = None
+
+
+def claim_single_instance():
+    """True if we are the only ClunkyClicker. Otherwise asks the running one to show itself."""
+    global _instance_mutex
+    _instance_mutex = kernel32.CreateMutexW(None, False, "Local\\ClunkyClicker.SingleInstance")
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS or kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+        hwnd = user32.FindWindowW(HIDDEN_CLASS, None)
+        if hwnd:
+            user32.PostMessageW(hwnd, user32.RegisterWindowMessageW("ClunkyClicker.ShowWindow"), 0, 0)
+        return False
+    return True
+
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def startup_command():
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --tray'
+    exe = sys.executable
+    pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    return f'"{pyw if os.path.exists(pyw) else exe}" "{os.path.abspath(__file__)}" --tray'
+
+
+def get_startup():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            return winreg.QueryValueEx(k, APP)[0]
+    except OSError:
+        return None
+
+
+def set_startup(on):
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if on:
+            winreg.SetValueEx(k, APP, 0, winreg.REG_SZ, startup_command())
+        else:
+            try:
+                winreg.DeleteValue(k, APP)
+            except FileNotFoundError:
+                pass
+
+
+def load_settings():
+    s = dict(DEFAULTS)
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            s.update(json.load(f))
+    except Exception:
+        pass
+    return s
+
+
+def save_settings(s):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(s, f, indent=2)
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------------------
+# UI
+# --------------------------------------------------------------------------------------
+def clamp_int(var, lo, hi, default):
+    try:
+        v = int(float(var.get()))
+    except Exception:
+        v = default
+    v = max(lo, min(hi, v))
+    var.set(v)
+    return v
+
+
+class StepDialog(tk.Toplevel):
+    def __init__(self, app, step, index):
+        super().__init__(app.root)
+        self.app = app
+        self.result = None
+        self.step = dict(step)
+        self.index = index
+        t = step["type"]
+        self.title(f"{STEP_LABELS[t]} step")
+        self.resizable(False, False)
+        self.transient(app.root)
+        if app.root.attributes("-topmost"):
+            self.attributes("-topmost", True)
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        self.vars = {}
+        row = 0
+        for key, label, kind in STEP_FIELDS[t]:
+            val = self.step.get(key, STEP_DEFAULTS[t].get(key))
+            if kind == "bool":
+                v = tk.BooleanVar(value=bool(val))
+                ttk.Checkbutton(frm, text=label, variable=v).grid(row=row, column=0, columnspan=2, sticky="w", pady=2)
+            else:
+                ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w", pady=2, padx=(0, 8))
+                v = tk.StringVar(value=str(val))
+                if kind.startswith("choice:"):
+                    w = ttk.Combobox(frm, textvariable=v, values=kind[7:].split(","), state="readonly", width=12)
+                else:
+                    w = ttk.Entry(frm, textvariable=v, width=14)
+                w.grid(row=row, column=1, sticky="w", pady=2)
+            self.vars[key] = (v, kind)
+            row += 1
+        if t in ("click", "move"):
+            self.pick_lbl = ttk.Label(frm, text="")
+            ttk.Button(frm, text="Pick position (3 s)", command=self.pick).grid(row=row, column=0, sticky="w", pady=(8, 0))
+            self.pick_lbl.grid(row=row, column=1, sticky="w", pady=(8, 0))
+            row += 1
+        bf = ttk.Frame(frm)
+        bf.grid(row=row, column=0, columnspan=2, pady=(12, 0), sticky="e")
+        ttk.Button(bf, text="OK", command=self.ok).pack(side="left", padx=4)
+        ttk.Button(bf, text="Cancel", command=self.destroy).pack(side="left")
+        self.bind("<Return>", lambda e: self.ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.grab_set()
+        self.wait_window()
+
+    def pick(self):
+        def done(x, y):
+            self.vars["x"][0].set(str(x))
+            self.vars["y"][0].set(str(y))
+            if "use_current" in self.vars:
+                self.vars["use_current"][0].set(False)
+            self.pick_lbl.config(text=f"Got ({x}, {y})")
+        self.app.countdown_pick(3, done, lambda n: self.pick_lbl.config(text=f"Hover the spot… {n}"))
+
+    def ok(self):
+        out = {"type": self.step["type"]}
+        try:
+            for key, (v, kind) in self.vars.items():
+                if kind == "bool":
+                    out[key] = bool(v.get())
+                elif kind == "int":
+                    out[key] = int(float(v.get()))
+                else:
+                    out[key] = v.get().strip()
+            t = out["type"]
+            if t == "key":
+                parse_key(out["key"])
+                out["key"] = out["key"].upper()
+            for k in ("count", "times"):
+                if k in out and out[k] < 1:
+                    raise ValueError(f"{k} must be at least 1")
+            if "interval" in out:
+                out["interval"] = max(1, min(600000, out["interval"]))
+            if t == "wait" and out["ms"] < 0:
+                raise ValueError("wait must be 0 or more")
+            if t == "loop":
+                limit = self.index + 1
+                if not (1 <= out["to_step"] <= limit):
+                    raise ValueError(f"Loop target must be a step from 1 to {limit} (at or before this step)")
+        except Exception as e:
+            messagebox.showerror(APP, str(e), parent=self)
+            return
+        self.result = out
+        self.destroy()
+
+
+class App:
+    def __init__(self):
+        self.s = load_settings()
+        self.root = tk.Tk()
+        self.root.title(f"{APP} {VERSION}")
+        self.root.minsize(640, 520)
+        self.events = queue.Queue()
+        self.worker = Worker()
+        self.inverting = False
+        self.capturing_hotkey = None  # name of setting being assigned
+        self.pick_pending = False
+        self.shot_busy = False
+        self.v_hk = {k: tk.StringVar(value=self.s[k]) for k in HOTKEY_KEYS}
+        self.start_hidden = "--tray" in sys.argv
+        self.stats = ClickStats(os.path.join(APP_DIR, "stats.json"))
+        self._tick = 0
+        try:
+            self.root.iconbitmap(default=resource_path(ICON_FILE))
+        except Exception:
+            pass
+
+        style = ttk.Style()
+        try:
+            style.theme_use("vista")
+        except Exception:
+            pass
+
+        self._build_status()
+        self._build_counter_bar()
+        nb = ttk.Notebook(self.root)
+        self.nb = nb
+        nb.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.tab_click = ttk.Frame(nb, padding=10)
+        self.tab_macro = ttk.Frame(nb, padding=10)
+        self.tab_invert = ttk.Frame(nb, padding=10)
+        self.tab_shot = ttk.Frame(nb, padding=10)
+        self.tab_stats = ttk.Frame(nb, padding=10)
+        self.tab_settings = ttk.Frame(nb, padding=10)
+        nb.add(self.tab_click, text="  Autoclicker  ")
+        nb.add(self.tab_macro, text="  Macro  ")
+        nb.add(self.tab_invert, text="  Invert mouse  ")
+        nb.add(self.tab_shot, text="  Screenshot  ")
+        nb.add(self.tab_stats, text="  Click stats  ")
+        nb.add(self.tab_settings, text="  Hotkeys & settings  ")
+        self._build_settings()  # first: creates shared vars (failsafe, beep, keep-awake)
+        self._build_clicker()
+        self._build_macro()
+        self._build_invert()
+        self._build_screenshot()
+        self._build_stats()
+        self._apply_hotkeys()
+        self.root.attributes("-topmost", bool(self.s["topmost"]))
+
+        winmm.timeBeginPeriod(1)
+        self.hooks = InputHooks(lambda vk: self.events.put(("key", vk)))
+        self.hooks.start()
+        self.hooks.ready.wait(2)
+        self._sync_invert_opts()
+        self.tray = TrayCounter(self.stats, lambda kind, payload: self.events.put((kind, payload)))
+        self.tray.start()
+        self.tray.ready.wait(3)
+        cur = get_startup()
+        if cur and cur != startup_command():  # app folder moved: keep the startup entry pointing at us
+            try:
+                set_startup(True)
+            except OSError:
+                pass
+        if self.start_hidden:
+            self.root.withdraw()
+
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close_button)
+        self.root.after(30000, self._stats_autosave)
+        self.root.after(10, self._pump)
+        self.root.after(100, self._refresh)
+        self._apply_awake()
+        self.root.after(2000, self._awake_tick)
+
+    # ---------------- status bar ----------------
+    def _build_status(self):
+        bar = tk.Frame(self.root)
+        bar.pack(fill="x", padx=8, pady=8)
+        mk = lambda: tk.Label(bar, text="", width=16, relief="raised", bd=2, cursor="hand2",
+                              font=("Segoe UI", 10, "bold"))
+        self.lbl_click, self.lbl_macro, self.lbl_inv, self.lbl_awake = mk(), mk(), mk(), mk()
+        # The status boxes are buttons too: click to toggle.
+        self.lbl_click.bind("<Button-1>", lambda e: self._ui_toggle_clicker())
+        self.lbl_macro.bind("<Button-1>", lambda e: self._ui_toggle_macro())
+        self.lbl_inv.bind("<Button-1>", lambda e: self.toggle_invert())
+        self.lbl_awake.bind("<Button-1>", lambda e: self.toggle_awake())
+        for w in (self.lbl_click, self.lbl_macro, self.lbl_inv, self.lbl_awake):
+            w.pack(side="left", padx=(0, 6), ipady=4, expand=True, fill="x")
+        self.lbl_info = ttk.Label(self.root, text="", foreground="#555")
+        self.lbl_info.pack(fill="x", padx=10)
+
+    # ---------------- autoclicker tab ----------------
+    def _build_clicker(self):
+        f = self.tab_click
+        s = self.s
+        self.v_interval = tk.StringVar(value=s["interval"])
+        self.v_jitter = tk.StringVar(value=s["jitter"])
+        self.v_button = tk.StringVar(value=s["button"])
+        self.v_ctype = tk.StringVar(value=s["click_type"])
+        self.v_hold = tk.StringVar(value=s["hold"])
+        self.v_repmode = tk.StringVar(value=s["repeat_mode"])
+        self.v_repcount = tk.StringVar(value=s["repeat_count"])
+        self.v_posmode = tk.StringVar(value=s["pos_mode"])
+        self.v_fx = tk.StringVar(value=s["fixed_x"])
+        self.v_fy = tk.StringVar(value=s["fixed_y"])
+
+        g1 = ttk.LabelFrame(f, text="Click interval", padding=8)
+        g1.pack(fill="x")
+        ttk.Label(g1, text="Milliseconds between clicks (1–500):").grid(row=0, column=0, sticky="w")
+        ttk.Spinbox(g1, from_=1, to=500, textvariable=self.v_interval, width=7).grid(row=0, column=1, padx=6)
+        self.lbl_rate = ttk.Label(g1, text="", foreground="#555")
+        self.lbl_rate.grid(row=0, column=2, sticky="w")
+        ttk.Label(g1, text="Random offset ± ms (humanize):").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Spinbox(g1, from_=0, to=100, textvariable=self.v_jitter, width=7).grid(row=1, column=1, padx=6, pady=(4, 0))
+        self.v_interval.trace_add("write", lambda *a: self._update_rate())
+        self._update_rate()
+
+        g2 = ttk.LabelFrame(f, text="Click options", padding=8)
+        g2.pack(fill="x", pady=8)
+        ttk.Label(g2, text="Button:").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(g2, textvariable=self.v_button, values=list(BUTTONS), state="readonly", width=8).grid(row=0, column=1, padx=6)
+        ttk.Label(g2, text="Type:").grid(row=0, column=2, sticky="w", padx=(12, 0))
+        ttk.Combobox(g2, textvariable=self.v_ctype, values=["Single", "Double"], state="readonly", width=8).grid(row=0, column=3, padx=6)
+        ttk.Label(g2, text="Hold (ms):").grid(row=0, column=4, sticky="w", padx=(12, 0))
+        ttk.Spinbox(g2, from_=0, to=1000, textvariable=self.v_hold, width=6).grid(row=0, column=5, padx=6)
+
+        g3 = ttk.LabelFrame(f, text="Repeat", padding=8)
+        g3.pack(fill="x")
+        ttk.Radiobutton(g3, text="Until stopped", value="forever", variable=self.v_repmode).grid(row=0, column=0, sticky="w")
+        ttk.Radiobutton(g3, text="Stop after", value="count", variable=self.v_repmode).grid(row=0, column=1, sticky="w", padx=(16, 0))
+        ttk.Spinbox(g3, from_=1, to=10_000_000, textvariable=self.v_repcount, width=9).grid(row=0, column=2, padx=6)
+        ttk.Label(g3, text="clicks").grid(row=0, column=3, sticky="w")
+
+        g4 = ttk.LabelFrame(f, text="Cursor position", padding=8)
+        g4.pack(fill="x", pady=8)
+        ttk.Radiobutton(g4, text="Wherever the cursor is", value="current", variable=self.v_posmode).grid(row=0, column=0, columnspan=4, sticky="w")
+        ttk.Radiobutton(g4, text="Move to fixed spot   X", value="fixed", variable=self.v_posmode).grid(row=1, column=0, sticky="w")
+        ttk.Entry(g4, textvariable=self.v_fx, width=7).grid(row=1, column=1, padx=4)
+        ttk.Label(g4, text="Y").grid(row=1, column=2)
+        ttk.Entry(g4, textvariable=self.v_fy, width=7).grid(row=1, column=3, padx=4)
+        ttk.Button(g4, text="Pick spot (3 s)", command=self._pick_fixed).grid(row=1, column=4, padx=(10, 0))
+
+        bf = ttk.Frame(f)
+        bf.pack(fill="x", pady=(4, 0))
+        self.btn_click = ttk.Button(bf, text="Start", command=self._ui_toggle_clicker)
+        self.btn_click.pack(side="left", ipadx=20, ipady=4)
+        self.lbl_count = ttk.Label(bf, text="", font=("Segoe UI", 10))
+        self.lbl_count.pack(side="left", padx=12)
+
+    def _update_rate(self):
+        try:
+            ms = max(1, min(500, int(float(self.v_interval.get()))))
+            self.lbl_rate.config(text=f"≈ {1000 / ms:.1f} clicks/sec")
+        except Exception:
+            self.lbl_rate.config(text="")
+
+    def _pick_fixed(self):
+        def done(x, y):
+            self.v_fx.set(x)
+            self.v_fy.set(y)
+            self.v_posmode.set("fixed")
+            self.info(f"Fixed spot set to ({x}, {y})")
+        self.countdown_pick(3, done, lambda n: self.info(f"Hover over the spot… {n}"))
+
+    def countdown_pick(self, secs, done, tick):
+        if secs <= 0:
+            x, y = get_cursor()
+            done(x, y)
+            return
+        tick(secs)
+        self.root.after(1000, lambda: self.countdown_pick(secs - 1, done, tick))
+
+    def clicker_cfg(self):
+        return {
+            "interval": clamp_int(self.v_interval, 1, 500, 15),
+            "jitter": clamp_int(self.v_jitter, 0, 100, 0),
+            "button": self.v_button.get(),
+            "double": self.v_ctype.get() == "Double",
+            "hold": clamp_int(self.v_hold, 0, 1000, 0),
+            "limit": clamp_int(self.v_repcount, 1, 10_000_000, 1000) if self.v_repmode.get() == "count" else 0,
+            "fixed": self.v_posmode.get() == "fixed",
+            "x": clamp_int(self.v_fx, -100000, 100000, 0),
+            "y": clamp_int(self.v_fy, -100000, 100000, 0),
+            "failsafe": self.v_failsafe.get(),
+        }
+
+    def toggle_clicker(self):
+        if self.worker.running and self.worker.kind == "clicker":
+            self.worker.stop()
+            self.feedback(False)
+        else:
+            self.worker.start("clicker", run_clicker, self.clicker_cfg())
+            self.feedback(True)
+
+    def _ui_toggle_clicker(self):
+        # Started from the button: give 2 s to move away so we don't click our own Stop button.
+        if self.worker.running and self.worker.kind == "clicker":
+            self.toggle_clicker()
+            return
+        def go(n):
+            if n == 0:
+                self.toggle_clicker()
+            else:
+                self.info(f"Starting in {n}… (tip: use {self.v_hk['hk_clicker'].get()} to start instantly)")
+                self.root.after(1000, lambda: go(n - 1))
+        go(2)
+
+    # ---------------- macro tab ----------------
+    def _build_macro(self):
+        f = self.tab_macro
+        self.macro = [dict(x) for x in self.s.get("macro", [])]
+        self.v_mrepeat = tk.StringVar(value=self.s["macro_repeat"])
+        top = ttk.Frame(f)
+        top.pack(fill="both", expand=True)
+        cols = ("n", "action", "details")
+        self.tree = ttk.Treeview(top, columns=cols, show="headings", height=10, selectmode="browse")
+        self.tree.heading("n", text="#")
+        self.tree.heading("action", text="Action")
+        self.tree.heading("details", text="Details")
+        self.tree.column("n", width=36, anchor="center", stretch=False)
+        self.tree.column("action", width=90, stretch=False)
+        self.tree.column("details", width=360)
+        sb = ttk.Scrollbar(top, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        self.tree.bind("<Double-1>", lambda e: self.edit_step())
+        self.tree.bind("<Delete>", lambda e: self.delete_step())
+
+        side = ttk.Frame(top, padding=(8, 0, 0, 0))
+        side.pack(side="left", fill="y")
+        ttk.Label(side, text="Add step:").pack(anchor="w")
+        for t in STEP_TYPES:
+            ttk.Button(side, text=STEP_LABELS[t], width=12, command=lambda t=t: self.add_step(t)).pack(pady=1)
+        ttk.Separator(side).pack(fill="x", pady=6)
+        for txt, cmd in (("Edit", self.edit_step), ("Duplicate", self.dup_step), ("Move up", lambda: self.move_step(-1)),
+                         ("Move down", lambda: self.move_step(1)), ("Delete", self.delete_step)):
+            ttk.Button(side, text=txt, width=12, command=cmd).pack(pady=1)
+
+        cap = ttk.LabelFrame(f, text="Quick capture", padding=6)
+        cap.pack(fill="x", pady=(8, 0))
+        self.v_cap_btn = tk.StringVar(value=self.s["cap_button"])
+        self.v_cap_count = tk.StringVar(value=self.s["cap_count"])
+        self.v_cap_int = tk.StringVar(value=self.s["cap_interval"])
+        self.lbl_cap = ttk.Label(cap, text="")
+        self.lbl_cap.grid(row=0, column=0, sticky="w")
+        ttk.Combobox(cap, textvariable=self.v_cap_btn, values=list(BUTTONS), state="readonly", width=7).grid(row=0, column=1, padx=4)
+        ttk.Label(cap, text="×").grid(row=0, column=2)
+        ttk.Spinbox(cap, from_=1, to=1_000_000, textvariable=self.v_cap_count, width=8).grid(row=0, column=3, padx=4)
+        ttk.Label(cap, text="every").grid(row=0, column=4)
+        ttk.Spinbox(cap, from_=1, to=60000, textvariable=self.v_cap_int, width=6).grid(row=0, column=5, padx=4)
+        ttk.Label(cap, text="ms").grid(row=0, column=6)
+
+        bot = ttk.Frame(f)
+        bot.pack(fill="x", pady=(8, 0))
+        ttk.Label(bot, text="Repeat whole macro").pack(side="left")
+        ttk.Spinbox(bot, from_=0, to=1_000_000, textvariable=self.v_mrepeat, width=7).pack(side="left", padx=4)
+        ttk.Label(bot, text="times (0 = forever)").pack(side="left")
+        self.btn_macro = ttk.Button(bot, text="Run", command=self._ui_toggle_macro)
+        self.btn_macro.pack(side="right", ipadx=14, ipady=3)
+        ttk.Button(bot, text="Load…", command=self.load_macro).pack(side="right", padx=4)
+        ttk.Button(bot, text="Save…", command=self.save_macro).pack(side="right")
+        ttk.Button(bot, text="Clear", command=self.clear_macro).pack(side="right", padx=4)
+        self._redraw_macro()
+
+    def _sel_index(self):
+        sel = self.tree.selection()
+        return self.tree.index(sel[0]) if sel else None
+
+    def _redraw_macro(self, select=None):
+        self.tree.delete(*self.tree.get_children())
+        for i, s in enumerate(self.macro):
+            self.tree.insert("", "end", values=(i + 1, STEP_LABELS.get(s["type"], s["type"]), describe_step(s)))
+        if select is not None and 0 <= select < len(self.macro):
+            iid = self.tree.get_children()[select]
+            self.tree.selection_set(iid)
+            self.tree.see(iid)
+
+    def _macro_busy(self):
+        if self.worker.running and self.worker.kind == "macro":
+            self.info("Stop the macro before editing it.")
+            return True
+        return False
+
+    def add_step(self, t):
+        if self._macro_busy():
+            return
+        sel = self._sel_index()
+        pos = len(self.macro) if sel is None else sel + 1
+        base = dict(STEP_DEFAULTS[t], type=t)
+        if t in ("click", "move"):
+            base["x"], base["y"] = get_cursor()
+        d = StepDialog(self, base, pos)
+        if d.result:
+            self.macro.insert(pos, d.result)
+            self._redraw_macro(pos)
+
+    def edit_step(self):
+        if self._macro_busy():
+            return
+        i = self._sel_index()
+        if i is None:
+            return
+        d = StepDialog(self, self.macro[i], i)
+        if d.result:
+            self.macro[i] = d.result
+            self._redraw_macro(i)
+
+    def dup_step(self):
+        if self._macro_busy():
+            return
+        i = self._sel_index()
+        if i is not None:
+            self.macro.insert(i + 1, dict(self.macro[i]))
+            self._redraw_macro(i + 1)
+
+    def move_step(self, d):
+        if self._macro_busy():
+            return
+        i = self._sel_index()
+        if i is None or not (0 <= i + d < len(self.macro)):
+            return
+        self.macro[i], self.macro[i + d] = self.macro[i + d], self.macro[i]
+        self._redraw_macro(i + d)
+
+    def delete_step(self):
+        if self._macro_busy():
+            return
+        i = self._sel_index()
+        if i is not None:
+            del self.macro[i]
+            self._redraw_macro(min(i, len(self.macro) - 1))
+
+    def clear_macro(self):
+        if self._macro_busy() or not self.macro:
+            return
+        if messagebox.askyesno(APP, "Remove all macro steps?"):
+            self.macro = []
+            self._redraw_macro()
+
+    def capture_step(self):
+        if self.worker.running and self.worker.kind == "macro":
+            return
+        x, y = get_cursor()
+        step = {"type": "click", "x": x, "y": y, "use_current": False,
+                "button": self.v_cap_btn.get(), "double": False,
+                "count": clamp_int(self.v_cap_count, 1, 1_000_000, 1),
+                "interval": clamp_int(self.v_cap_int, 1, 60000, 15)}
+        self.macro.append(step)
+        self._redraw_macro(len(self.macro) - 1)
+        self.info(f"Added step {len(self.macro)}: {describe_step(step)}")
+        if self.v_beep.get():
+            beep(True)
+
+    def save_macro(self):
+        os.makedirs(os.path.join(CONFIG_DIR, "macros"), exist_ok=True)
+        p = filedialog.asksaveasfilename(parent=self.root, initialdir=os.path.join(CONFIG_DIR, "macros"),
+                                         defaultextension=".json", filetypes=[("ClunkyClicker macro", "*.json")])
+        if p:
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump({"app": APP, "repeat": clamp_int(self.v_mrepeat, 0, 1_000_000, 0), "steps": self.macro}, fh, indent=2)
+            self.info(f"Saved {os.path.basename(p)}")
+
+    def load_macro(self):
+        if self._macro_busy():
+            return
+        os.makedirs(os.path.join(CONFIG_DIR, "macros"), exist_ok=True)
+        p = filedialog.askopenfilename(parent=self.root, initialdir=os.path.join(CONFIG_DIR, "macros"),
+                                       filetypes=[("ClunkyClicker macro", "*.json"), ("All files", "*.*")])
+        if not p:
+            return
+        try:
+            with open(p, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            steps = data["steps"] if isinstance(data, dict) else data
+            for s in steps:
+                if s.get("type") not in STEP_TYPES:
+                    raise ValueError(f"unknown step type {s.get('type')!r}")
+                for k, v in STEP_DEFAULTS[s["type"]].items():
+                    s.setdefault(k, v)
+            self.macro = steps
+            if isinstance(data, dict) and "repeat" in data:
+                self.v_mrepeat.set(data["repeat"])
+            self._redraw_macro()
+            self.info(f"Loaded {os.path.basename(p)}")
+        except Exception as e:
+            messagebox.showerror(APP, f"Couldn't load macro:\n{e}")
+
+    def toggle_macro(self):
+        if self.worker.running and self.worker.kind == "macro":
+            self.worker.stop()
+            self.feedback(False)
+            return
+        if not self.macro:
+            self.info("Macro is empty — add steps first (tip: hover and press "
+                      f"{self.v_hk['hk_capture'].get()} to add a click step).")
+            return
+        reps = clamp_int(self.v_mrepeat, 0, 1_000_000, 0)
+        self.worker.start("macro", run_macro, [dict(s) for s in self.macro], reps, self.v_failsafe.get())
+        self.feedback(True)
+
+    def _ui_toggle_macro(self):
+        if self.worker.running and self.worker.kind == "macro":
+            self.toggle_macro()
+            return
+        def go(n):
+            if n == 0:
+                self.toggle_macro()
+            else:
+                self.info(f"Macro starting in {n}…")
+                self.root.after(1000, lambda: go(n - 1))
+        go(2)
+
+    # ---------------- invert tab ----------------
+    def _build_invert(self):
+        f = self.tab_invert
+        self.v_inv_y = tk.BooleanVar(value=self.s["invert_y"])
+        self.v_inv_x = tk.BooleanVar(value=self.s["invert_x"])
+        self.v_recenter = tk.BooleanVar(value=self.s["recenter"])
+        g = ttk.LabelFrame(f, text="Axes to flip while inversion is on", padding=8)
+        g.pack(fill="x")
+        ttk.Checkbutton(g, text="Invert vertical (Y) — up is down", variable=self.v_inv_y, command=self._sync_invert_opts).pack(anchor="w")
+        ttk.Checkbutton(g, text="Invert horizontal (X)", variable=self.v_inv_x, command=self._sync_invert_opts).pack(anchor="w")
+        ttk.Checkbutton(g, text="Keep cursor away from screen edges (helps games that don't re-center the cursor)",
+                        variable=self.v_recenter, command=self._sync_invert_opts).pack(anchor="w", pady=(6, 0))
+        bf = ttk.Frame(f)
+        bf.pack(fill="x", pady=10)
+        self.btn_inv = ttk.Button(bf, text="Turn inversion ON", command=self.toggle_invert)
+        self.btn_inv.pack(side="left", ipadx=10, ipady=4)
+        notes = (
+            "How it works: while ON, ClunkyClicker swallows your real mouse movement and re-sends it with the "
+            "chosen axis flipped. Games see the flipped movement as normal mouse input.\n\n"
+            "For the cleanest 1:1 feel:\n"
+            "  • Turn OFF Windows 'Enhance pointer precision' (Mouse settings → Additional mouse settings → Pointer Options).\n"
+            "  • Leave Windows pointer speed at the default (middle notch, 10).\n"
+            "  • If a game ignores it, run ClunkyClicker as administrator (games running elevated can't be fed input "
+            "from a normal-privilege app).\n\n"
+            "Turn it OFF before using the desktop — the regular cursor will be inverted too.\n"
+            "Some online games with kernel anti-cheat reject or flag injected input; use it in single-player titles."
+        )
+        ttk.Label(f, text=notes, wraplength=520, justify="left", foreground="#333").pack(anchor="w")
+
+    def _sync_invert_opts(self):
+        if hasattr(self, "hooks"):
+            self.hooks.invert_y = bool(self.v_inv_y.get())
+            self.hooks.invert_x = bool(self.v_inv_x.get())
+            self.hooks.recenter = bool(self.v_recenter.get())
+
+    def toggle_invert(self):
+        self.inverting = not self.inverting
+        self._sync_invert_opts()
+        self.hooks.set_inversion(self.inverting)
+        self.feedback(self.inverting)
+
+    # ---------------- settings tab ----------------
+    def _build_settings(self):
+        f = self.tab_settings
+        g = ttk.LabelFrame(f, text="Hotkeys (work even while a game has focus)", padding=8)
+        g.pack(fill="x")
+        rows = [("hk_clicker", "Start / stop autoclicker"), ("hk_invert", "Toggle mouse inversion"),
+                ("hk_macro", "Start / stop macro"), ("hk_capture", "Add click step at cursor (macro)"),
+                ("hk_shot", "Take screenshot")]
+        for r, (key, label) in enumerate(rows):
+            ttk.Label(g, text=label).grid(row=r, column=0, sticky="w", pady=2)
+            ttk.Label(g, textvariable=self.v_hk[key], width=12, relief="sunken", anchor="center").grid(row=r, column=1, padx=8)
+            ttk.Button(g, text="Change…", command=lambda k=key: self._begin_hotkey(k)).grid(row=r, column=2)
+
+        self.v_awake = tk.BooleanVar(value=self.s["awake"])
+        self.v_awake_min = tk.StringVar(value=self.s["awake_minutes"])
+        self.v_awake_method = tk.StringVar(value=self.s["awake_method"] if self.s["awake_method"] in AWAKE_METHODS
+                                           else AWAKE_METHODS[0])
+        ga = ttk.LabelFrame(f, text="Keep awake", padding=8)
+        ga.pack(fill="x", pady=(8, 0))
+        ttk.Checkbutton(ga, text="Keep the PC from sleeping, locking or showing me as Away",
+                        variable=self.v_awake, command=self._apply_awake).grid(row=0, column=0, columnspan=4, sticky="w")
+        ttk.Label(ga, text="Nudge after").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Spinbox(ga, from_=0.5, to=120, increment=0.5, textvariable=self.v_awake_min, width=6).grid(row=1, column=1, padx=4, pady=(4, 0))
+        ttk.Label(ga, text="minutes idle, using").grid(row=1, column=2, sticky="w", pady=(4, 0))
+        ttk.Combobox(ga, textvariable=self.v_awake_method, values=AWAKE_METHODS, state="readonly", width=28).grid(row=1, column=3, padx=4, pady=(4, 0))
+        ttk.Label(ga, foreground="#555", wraplength=520, justify="left",
+                  text="Only nudges when you've actually been idle that long. Neither method types a character, so open "
+                       "SSH / terminal sessions aren't touched. Also tells Windows not to sleep or blank the screen.").grid(
+            row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+        self.v_failsafe = tk.BooleanVar(value=self.s["failsafe"])
+        self.v_beep = tk.BooleanVar(value=self.s["beep"])
+        self.v_top = tk.BooleanVar(value=self.s["topmost"])
+        g2 = ttk.LabelFrame(f, text="General", padding=8)
+        g2.pack(fill="x", pady=8)
+        ttk.Checkbutton(g2, text="Failsafe: slam the cursor into the top-left corner to stop clicking / macro",
+                        variable=self.v_failsafe).pack(anchor="w")
+        ttk.Checkbutton(g2, text="Beep when things turn on / off", variable=self.v_beep).pack(anchor="w")
+        ttk.Checkbutton(g2, text="Keep this window on top", variable=self.v_top,
+                        command=lambda: self.root.attributes("-topmost", bool(self.v_top.get()))).pack(anchor="w")
+        self.v_startup = tk.BooleanVar(value=bool(get_startup()))
+        self.v_close_tray = tk.BooleanVar(value=self.s["close_to_tray"])
+        g3 = ttk.LabelFrame(f, text="Startup & tray", padding=8)
+        g3.pack(fill="x")
+        ttk.Checkbutton(g3, text="Start with Windows (opens quietly in the tray, so no clicks are missed)",
+                        variable=self.v_startup, command=self._apply_startup).pack(anchor="w")
+        ttk.Checkbutton(g3, text="Window's X button hides to the tray (keeps counting). Exit from the tray icon's menu.",
+                        variable=self.v_close_tray).pack(anchor="w")
+        ttk.Label(f, text=f"Settings, macros, screenshots and stats live in {APP_DIR}", foreground="#777").pack(anchor="w", pady=(4, 0))
+
+    # ---------------- keep awake ----------------
+    def toggle_awake(self):
+        self.v_awake.set(not self.v_awake.get())
+        self._apply_awake()
+
+    def _apply_awake(self):
+        on = bool(self.v_awake.get())
+        if on:
+            kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+        else:
+            kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+        if getattr(self, "_awake_ready", False):
+            self.info("Keep awake ON" if on else "Keep awake off")
+            self.feedback(on)
+        self._awake_ready = True
+
+    def _awake_tick(self):
+        try:
+            if self.v_awake.get():
+                try:
+                    mins = max(0.5, min(120.0, float(self.v_awake_min.get())))
+                except ValueError:
+                    mins = 5.0
+                if idle_ms() >= mins * 60_000:
+                    if self.v_awake_method.get().startswith("F15"):
+                        key_down(0x7E)
+                        key_up(0x7E)
+                    else:
+                        mouse_rel_move(1, 0)
+                        time.sleep(0.02)
+                        mouse_rel_move(-1, 0)
+                    self.last_nudge = time.strftime("%H:%M:%S")
+        finally:
+            self.root.after(2000, self._awake_tick)
+
+    # ---------------- screenshot ----------------
+    def _build_screenshot(self):
+        f = self.tab_shot
+        self.v_shot_mode = tk.StringVar(value=self.s["shot_mode"])
+        self.v_shot_save = tk.BooleanVar(value=self.s["shot_save"])
+        self.v_shot_clip = tk.BooleanVar(value=self.s["shot_clip"])
+        self.v_shot_dir = tk.StringVar(value=self.s["shot_dir"])
+        self.v_shot_hide = tk.BooleanVar(value=self.s["shot_hide"])
+
+        g = ttk.LabelFrame(f, text="What to capture", padding=8)
+        g.pack(fill="x")
+        self.cb_mode = ttk.Combobox(g, textvariable=self.v_shot_mode, state="readonly", width=40,
+                                    postcommand=self._refresh_monitors)
+        self.cb_mode.pack(anchor="w")
+        self._refresh_monitors()
+        ttk.Label(g, foreground="#555", text="Select area: drag a box (Esc or right-click cancels).").pack(anchor="w", pady=(4, 0))
+
+        g2 = ttk.LabelFrame(f, text="Where it goes", padding=8)
+        g2.pack(fill="x", pady=8)
+        ttk.Checkbutton(g2, text="Copy to clipboard", variable=self.v_shot_clip).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Checkbutton(g2, text="Save PNG to folder:", variable=self.v_shot_save).grid(row=1, column=0, sticky="w")
+        ttk.Entry(g2, textvariable=self.v_shot_dir, width=44).grid(row=1, column=1, padx=4)
+        ttk.Button(g2, text="Browse…", command=self._pick_shot_dir).grid(row=1, column=2)
+        ttk.Button(g2, text="Open folder", command=self._open_shot_dir).grid(row=2, column=2, pady=(4, 0))
+
+        g3 = ttk.LabelFrame(f, text="Options", padding=8)
+        g3.pack(fill="x")
+        ttk.Checkbutton(g3, text="Hide ClunkyClicker while capturing", variable=self.v_shot_hide).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(g3, text="Hotkey:").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Label(g3, textvariable=self.v_hk["hk_shot"], width=12, relief="sunken", anchor="center").grid(row=1, column=1, padx=8, pady=(4, 0))
+        ttk.Button(g3, text="Change…", command=lambda: self._begin_hotkey("hk_shot")).grid(row=1, column=2, pady=(4, 0))
+
+        bf = ttk.Frame(f)
+        bf.pack(fill="x", pady=10)
+        self.btn_shot = ttk.Button(bf, text="", command=self.take_screenshot)
+        self.btn_shot.pack(side="left", ipadx=14, ipady=4)
+
+    def _refresh_monitors(self):
+        self.monitors = list_monitors()
+        vals = ["Select area", "All screens"]
+        for i, (x, y, w, h, prim) in enumerate(self.monitors):
+            vals.append(f"Monitor {i + 1}{' (primary)' if prim else ''} — {w}×{h}")
+        self.cb_mode.configure(values=vals)
+        cur = self.v_shot_mode.get()
+        if cur not in vals:
+            m = re.match(r"Monitor (\d+)", cur)
+            match = [v for v in vals if m and v.startswith(f"Monitor {m.group(1)}")]
+            self.v_shot_mode.set(match[0] if match else "Select area")
+
+    def _pick_shot_dir(self):
+        d = filedialog.askdirectory(parent=self.root, initialdir=self.v_shot_dir.get() or os.path.expanduser("~"))
+        if d:
+            self.v_shot_dir.set(os.path.normpath(d))
+            self.v_shot_save.set(True)
+
+    def _open_shot_dir(self):
+        d = self.v_shot_dir.get()
+        os.makedirs(d, exist_ok=True)
+        os.startfile(d)
+
+    def take_screenshot(self):
+        if self.shot_busy:
+            return
+        if not (self.v_shot_save.get() or self.v_shot_clip.get()):
+            self.info("Screenshot: tick 'Copy to clipboard' and/or 'Save PNG' first.")
+            return
+        self.shot_busy = True
+        if self.v_shot_hide.get():
+            self.root.attributes("-alpha", 0.0)
+        mode = self.v_shot_mode.get()
+        if mode == "Select area":
+            self.root.after(60, self._select_area)
+            return
+        if mode == "All screens":
+            rect = virtual_screen()
+        else:
+            self._refresh_monitors()
+            m = re.match(r"Monitor (\d+)", self.v_shot_mode.get())
+            idx = int(m.group(1)) - 1 if m else 0
+            if idx >= len(self.monitors):
+                idx = 0
+            rect = self.monitors[idx][:4]
+        self.root.after(150, lambda: self._capture(*rect))
+
+    def _select_area(self):
+        vx, vy, vw, vh = virtual_screen()
+        ov = tk.Toplevel(self.root)
+        ov.overrideredirect(True)
+        ov.geometry(f"{vw}x{vh}+{vx}+{vy}")
+        ov.attributes("-alpha", 0.35)
+        ov.attributes("-topmost", True)
+        c = tk.Canvas(ov, bg="black", highlightthickness=0, cursor="crosshair")
+        c.pack(fill="both", expand=True)
+        prim = next((m for m in list_monitors() if m[4]), (0, 0, vw, vh, True))
+        c.create_text(prim[0] - vx + prim[2] // 2, prim[1] - vy + 50, fill="white", font=("Segoe UI", 16, "bold"),
+                      text="Drag to select an area  ·  Esc / right-click to cancel")
+        st = {"x0": 0, "y0": 0, "rect": None}
+
+        def press(e):
+            st["x0"], st["y0"] = e.x, e.y
+            st["rect"] = c.create_rectangle(e.x, e.y, e.x, e.y, outline="#ff3030", width=2, fill="white")
+
+        def drag(e):
+            if st["rect"]:
+                c.coords(st["rect"], st["x0"], st["y0"], e.x, e.y)
+
+        def release(e):
+            x1, y1 = min(st["x0"], e.x), min(st["y0"], e.y)
+            w, h = abs(e.x - st["x0"]), abs(e.y - st["y0"])
+            ov.destroy()
+            if w < 4 or h < 4:
+                self._shot_done("Screenshot cancelled")
+            else:
+                self.root.after(120, lambda: self._capture(x1 + vx, y1 + vy, w, h))
+
+        def cancel(e=None):
+            ov.destroy()
+            self._shot_done("Screenshot cancelled")
+
+        c.bind("<ButtonPress-1>", press)
+        c.bind("<B1-Motion>", drag)
+        c.bind("<ButtonRelease-1>", release)
+        c.bind("<Button-3>", cancel)
+        ov.bind("<Escape>", cancel)
+        ov.focus_force()
+        ov.grab_set()
+
+    def _capture(self, x, y, w, h):
+        try:
+            bgra = grab_screen(x, y, w, h)
+        except Exception as e:
+            self._shot_done(f"Screenshot failed: {e}")
+            return
+        self.root.attributes("-alpha", 1.0)
+        msgs = []
+        if self.v_shot_clip.get():
+            try:
+                copy_image_to_clipboard(int(self.root.wm_frame(), 16), w, h, bgra)
+                msgs.append("copied to clipboard")
+            except Exception as e:
+                msgs.append(f"clipboard failed ({e})")
+        if self.v_shot_save.get():
+            folder = self.v_shot_dir.get()
+            name = time.strftime(f"{APP}_%Y-%m-%d_%H-%M-%S")
+
+            def save():
+                try:
+                    os.makedirs(folder, exist_ok=True)
+                    path = os.path.join(folder, name + ".png")
+                    n = 2
+                    while os.path.exists(path):
+                        path = os.path.join(folder, f"{name}_{n}.png")
+                        n += 1
+                    with open(path, "wb") as fh:
+                        fh.write(encode_png(w, h, bgra))
+                    out = f"saved {os.path.basename(path)}"
+                except Exception as e:
+                    out = f"save failed ({e})"
+                self.events.put(("info", f"Screenshot {w}×{h}: " + ", ".join(msgs + [out])))
+
+            threading.Thread(target=save, daemon=True).start()
+            self._shot_done(None)
+        else:
+            self._shot_done(f"Screenshot {w}×{h}: " + ", ".join(msgs))
+        if self.v_beep.get():
+            beep(True)
+
+    def _shot_done(self, msg):
+        self.root.attributes("-alpha", 1.0)
+        self.shot_busy = False
+        if msg:
+            self.info(msg)
+
+    def _apply_startup(self):
+        try:
+            set_startup(bool(self.v_startup.get()))
+            self.info("Will start with Windows (in the tray)" if self.v_startup.get() else "Removed from Windows startup")
+        except OSError as e:
+            self.v_startup.set(bool(get_startup()))
+            messagebox.showerror(APP, f"Couldn't change Windows startup:\n{e}")
+
+    # ---------------- click counter ----------------
+    def _build_counter_bar(self):
+        bar = tk.Frame(self.root, bg="#20252c", cursor="hand2")
+        bar.pack(side="bottom", fill="x")
+        self.lbl_total = tk.Label(bar, text="", bg="#20252c", fg="white", font=("Segoe UI", 11, "bold"), cursor="hand2")
+        self.lbl_total.pack(side="left", padx=(10, 14), pady=5)
+        self.lbl_split = tk.Label(bar, text="", bg="#20252c", fg="#c4cbd4", font=("Segoe UI", 10), cursor="hand2")
+        self.lbl_split.pack(side="left", pady=5)
+        for w in (bar, self.lbl_total, self.lbl_split):
+            w.bind("<Button-1>", lambda e: self.nb.select(self.tab_stats))
+
+    def _build_stats(self):
+        f = self.tab_stats
+        top = ttk.Frame(f)
+        top.pack(fill="x")
+        self.st_big = ttk.Label(top, text="0", font=("Segoe UI", 30, "bold"))
+        self.st_big.pack(anchor="w")
+        self.st_since = ttk.Label(top, text="", foreground="#555")
+        self.st_since.pack(anchor="w")
+
+        g = ttk.LabelFrame(f, text="Where the clicks came from", padding=8)
+        g.pack(fill="x", pady=(10, 0))
+        self.st_rows = {}
+        rows = [("physical", "Physical (your actual mouse)"), ("clunky", "Virtual: sent by ClunkyClicker"),
+                ("other", "Virtual: sent by other programs"), ("today", "Today"), ("session", "Since ClunkyClicker started"),
+                ("best", "Best day")]
+        for r, (key, label) in enumerate(rows):
+            ttk.Label(g, text=label).grid(row=r, column=0, sticky="w", pady=1)
+            v = ttk.Label(g, text="0", font=("Segoe UI", 10, "bold"))
+            v.grid(row=r, column=1, sticky="e", padx=(30, 0), pady=1)
+            self.st_rows[key] = v
+
+        g2 = ttk.LabelFrame(f, text="Physical clicks by button", padding=8)
+        g2.pack(fill="x", pady=8)
+        self.st_btn = {}
+        for c, (key, label) in enumerate([("left", "Left"), ("right", "Right"), ("middle", "Middle"),
+                                          ("x1", "Back"), ("x2", "Forward")]):
+            ttk.Label(g2, text=label, foreground="#555").grid(row=0, column=c, padx=14)
+            v = ttk.Label(g2, text="0", font=("Segoe UI", 11, "bold"))
+            v.grid(row=1, column=c, padx=14)
+            self.st_btn[key] = v
+
+        ttk.Label(f, foreground="#555", wraplength=560, justify="left",
+                  text="Counts every mouse click on this PC while ClunkyClicker is running, whether the window is open "
+                       "or it's sitting in the tray. Turn on 'Start with Windows' on the settings tab so none are missed. "
+                       "Physical vs virtual is decided by Windows: real devices report a hardware ID, software-sent "
+                       "clicks don't.").pack(anchor="w")
+        ttk.Button(f, text="Reset stats…", command=self._reset_stats).pack(anchor="w", pady=(10, 0))
+
+    def _update_counters(self):
+        sn = self.stats.snapshot()
+        self.lbl_total.config(text=f"{sn['total']:,} lifetime clicks")
+        self.lbl_split.config(text=f"Physical {sn['physical']:,}   ·   Virtual {sn['virtual']:,}   ·   Today {sn['today']:,}")
+        self.st_big.config(text=f"{sn['total']:,}")
+        try:
+            since = time.strftime("%b %d, %Y", time.strptime(sn["since"], "%Y-%m-%d"))
+        except ValueError:
+            since = sn["since"]
+        self.st_since.config(text=f"lifetime clicks since {since}")
+        r = self.st_rows
+        r["physical"].config(text=f"{sn['physical']:,}")
+        r["clunky"].config(text=f"{sn['clunky']:,}")
+        r["other"].config(text=f"{sn['other']:,}")
+        r["today"].config(text=f"{sn['today']:,}  ({sn['today_physical']:,} physical)")
+        r["session"].config(text=f"{sn['session']:,}")
+        r["best"].config(text=f"{sn['best_total']:,} on {sn['best_day']}" if sn["best_day"] else "—")
+        for k, v in self.st_btn.items():
+            v.config(text=f"{sn['buttons'].get(k, 0):,}")
+        if self._tick % 30 == 1:
+            self.tray.set_tip(f"{APP}\n{sn['total']:,} lifetime clicks\nToday: {sn['today']:,}")
+
+    def _stats_autosave(self):
+        self.stats.save()
+        self.root.after(30000, self._stats_autosave)
+
+    def _reset_stats(self):
+        if messagebox.askyesno(APP, "Reset all click stats to zero? This can't be undone."):
+            self.stats.reset()
+            self._update_counters()
+            self.info("Click stats reset")
+
+    def _begin_hotkey(self, key):
+        self.capturing_hotkey = key
+        self.v_hk[key].set("press a key…")
+
+    def _apply_hotkeys(self):
+        self.hotkeys = {}
+        actions = {"hk_clicker": self.toggle_clicker, "hk_invert": self.toggle_invert,
+                   "hk_macro": self.toggle_macro, "hk_capture": self.capture_step,
+                   "hk_shot": self.take_screenshot}
+        for key, fn in actions.items():
+            try:
+                self.hotkeys[parse_key(self.v_hk[key].get())] = fn
+            except Exception:
+                pass
+        self.btn_click.config(text=f"Start ({self.v_hk['hk_clicker'].get()})")
+        self.lbl_cap.config(text=f"Hover a spot and press {self.v_hk['hk_capture'].get()} to add a step:")
+
+    # ---------------- event pump / refresh ----------------
+    def _pump(self):
+        try:
+            while True:
+                kind, vk = self.events.get_nowait()
+                if kind == "info":
+                    self.info(vk)
+                    continue
+                if kind in ("show", "exit", "toggle_clicker", "toggle_invert", "toggle_awake"):
+                    {"show": self.show_window, "exit": self.quit_app, "toggle_clicker": self.toggle_clicker,
+                     "toggle_invert": self.toggle_invert, "toggle_awake": self.toggle_awake}[kind]()
+                    if kind == "exit":
+                        return
+                    continue
+                if kind != "key":
+                    continue
+                if self.capturing_hotkey:
+                    key = self.capturing_hotkey
+                    self.capturing_hotkey = None
+                    if vk == 0x1B:  # Esc cancels
+                        self.v_hk[key].set(self.s[key])
+                    else:
+                        name = vk_name(vk)
+                        for other, v in self.v_hk.items():  # swap if already in use
+                            if other != key and v.get() == name:
+                                v.set(self.s[key])
+                        self.v_hk[key].set(name)
+                    self._snapshot()
+                    self._apply_hotkeys()
+                    continue
+                fn = self.hotkeys.get(vk)
+                if fn:
+                    fn()
+        except queue.Empty:
+            pass
+        self.root.after(10, self._pump)
+
+    def _refresh(self):
+        w = self.worker
+        running_click = w.running and w.kind == "clicker"
+        running_macro = w.running and w.kind == "macro"
+        hk = {k: v.get() for k, v in self.v_hk.items()}
+        self.lbl_click.config(text=f"Clicker [{hk['hk_clicker']}]: {'ON' if running_click else 'off'}",
+                              bg="#2e9d4b" if running_click else "#d9d9d9", fg="white" if running_click else "black")
+        self.lbl_macro.config(text=f"Macro [{hk['hk_macro']}]: {'RUNNING' if running_macro else 'idle'}",
+                              bg="#2a6fd6" if running_macro else "#d9d9d9", fg="white" if running_macro else "black")
+        self.lbl_inv.config(text=f"Invert [{hk['hk_invert']}]: {'ON' if self.inverting else 'off'}",
+                            bg="#d6812a" if self.inverting else "#d9d9d9", fg="white" if self.inverting else "black")
+        self.btn_click.config(text=f"Stop ({hk['hk_clicker']})" if running_click else f"Start ({hk['hk_clicker']})")
+        self.btn_macro.config(text=f"Stop ({hk['hk_macro']})" if running_macro else f"Run ({hk['hk_macro']})")
+        self.btn_inv.config(text=f"Turn inversion {'OFF' if self.inverting else 'ON'} ({hk['hk_invert']})")
+        awake = bool(self.v_awake.get())
+        self.lbl_awake.config(text=f"Keep awake: {'ON' if awake else 'off'}",
+                              bg="#8a4fc4" if awake else "#d9d9d9", fg="white" if awake else "black")
+        self.btn_shot.config(text=f"Take screenshot ({hk['hk_shot']})")
+        self.tray.state.update(clicker=running_click, invert=self.inverting, awake=awake)
+        self._tick += 1
+        if self._tick % 3 == 1:
+            self._update_counters()
+        st = w.status
+        if w.kind == "clicker" and st:
+            clicks = st.get("clicks", 0)
+            el = time.perf_counter() - st.get("started", time.perf_counter())
+            rate = clicks / el if running_click and el > 0.5 else 0
+            self.lbl_count.config(text=f"{clicks:,} clicks" + (f"  ·  {rate:.1f}/s" if rate else ""))
+        if w.kind == "macro" and st and running_macro:
+            self.info(f"Macro: {st.get('step', '')}  ·  {st.get('clicks', 0):,} clicks")
+        if st.get("msg") and not w.running:
+            self.info(st["msg"])
+            st["msg"] = ""
+            if self.v_beep.get():
+                beep(False)
+        self.root.after(100, self._refresh)
+
+    def info(self, text):
+        self.lbl_info.config(text=text)
+
+    def feedback(self, on):
+        if self.v_beep.get():
+            beep(on)
+
+    def _snapshot(self):
+        s = self.s
+        try:
+            s.update({
+                "interval": clamp_int(self.v_interval, 1, 500, 15), "jitter": clamp_int(self.v_jitter, 0, 100, 0),
+                "button": self.v_button.get(), "click_type": self.v_ctype.get(),
+                "hold": clamp_int(self.v_hold, 0, 1000, 0), "repeat_mode": self.v_repmode.get(),
+                "repeat_count": clamp_int(self.v_repcount, 1, 10_000_000, 1000), "pos_mode": self.v_posmode.get(),
+                "fixed_x": clamp_int(self.v_fx, -100000, 100000, 0), "fixed_y": clamp_int(self.v_fy, -100000, 100000, 0),
+                "invert_y": bool(self.v_inv_y.get()), "invert_x": bool(self.v_inv_x.get()),
+                "recenter": bool(self.v_recenter.get()), "failsafe": bool(self.v_failsafe.get()),
+                "beep": bool(self.v_beep.get()), "topmost": bool(self.v_top.get()),
+                "macro": self.macro, "macro_repeat": clamp_int(self.v_mrepeat, 0, 1_000_000, 0),
+                "cap_button": self.v_cap_btn.get(), "cap_count": clamp_int(self.v_cap_count, 1, 1_000_000, 1),
+                "cap_interval": clamp_int(self.v_cap_int, 1, 60000, 15),
+                "awake": bool(self.v_awake.get()), "awake_method": self.v_awake_method.get(),
+                "shot_mode": self.v_shot_mode.get(), "shot_save": bool(self.v_shot_save.get()),
+                "shot_clip": bool(self.v_shot_clip.get()), "shot_dir": self.v_shot_dir.get(),
+                "shot_hide": bool(self.v_shot_hide.get()),
+                "close_to_tray": bool(self.v_close_tray.get()),
+            })
+            try:
+                s["awake_minutes"] = max(0.5, min(120.0, float(self.v_awake_min.get())))
+            except ValueError:
+                pass
+            for k, v in self.v_hk.items():
+                parse_key(v.get())
+                s[k] = v.get()
+        except Exception:
+            pass
+        save_settings(s)
+
+    def on_close_button(self):
+        """The window's X: hide to the tray (keeps counting) unless that option is off."""
+        if self.v_close_tray.get() and self.tray.icon_ok:
+            self._snapshot()
+            self.root.withdraw()
+            if not self.s.get("tray_hint_shown"):
+                self.tray.balloon(APP, "Still running in the tray, counting clicks. Right-click the icon to exit.")
+                self.s["tray_hint_shown"] = True
+                save_settings(self.s)
+        else:
+            self.quit_app()
+
+    def show_window(self):
+        self.root.deiconify()
+        self.root.state("normal")
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.after(200, lambda: self.root.attributes("-topmost", bool(self.v_top.get())))
+        self.root.focus_force()
+
+    def quit_app(self):
+        self.worker.stop()
+        if self.inverting:
+            self.hooks.set_inversion(False)
+        self._snapshot()
+        self.stats.save(force=True)
+        self.tray.stop()
+        self.hooks.stop()
+        kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+        winmm.timeEndPeriod(1)
+        self.root.destroy()
+
+    on_close = quit_app
+
+    def run(self):
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    sys.setswitchinterval(0.001)  # keep hook callbacks snappy while worker threads run
+    if claim_single_instance():
+        App().run()

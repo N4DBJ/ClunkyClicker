@@ -1,0 +1,51 @@
+# ClunkyClicker
+
+A small, portable Windows utility for gamers: an autoclicker, a step-by-step macro runner, a mouse-inversion toggle for games without "invert Y", a screenshot tool, keep-awake, a Game mode that mutes accidental Windows shortcuts, and a lifetime click counter.
+
+Pure Python 3 + Tkinter + Win32 (via `ctypes`). No third-party packages, and it builds to a single `.exe`.
+
+## Features
+
+- **Autoclicker:** 1–500 ms between clicks (default 15 ms ≈ 67/s), random offset, left/right/middle, single/double, hold time, stop after N clicks or after a set time (days/hours/minutes/seconds). Clicks wherever the cursor is, or at a fixed spot.
+- **Macros:** click (a number of times *or* for a number of seconds), move, wait, key press, scroll and nested loops. Quick-capture steps with a hotkey, see live rate estimates, save and load as JSON.
+- **Invert mouse:** flips vertical (and optionally horizontal) mouse movement for games that don't offer it.
+- **Screenshots:** drag-select an area, all screens or a single monitor; copy to the clipboard and/or save as PNG.
+- **Keep awake:** stops sleep, lock and "Away" with a tiny idle nudge. It never types a character.
+- **Game mode:** mutes the Windows key and the Sticky/Filter/Toggle/Mouse Keys and High Contrast shortcuts for the current session, and restores them exactly afterwards.
+- **Click stats:** lifetime clicks split into physical vs virtual (sent by ClunkyClicker or by other programs), per button and per device. Logitech Unifying/Nano receivers are asked which mouse is paired.
+- **Quality of life:** system tray, start with Windows, single instance, global hotkeys, light/dark/match-Windows themes, tooltips, and a built-in user guide (F1).
+- **Light on resources:** about 35 MB of RAM, ~0% CPU idle or clicking at 15 ms.
+
+## Getting it
+
+**Run from source** (Windows, Python 3.11+ with Tkinter):
+
+```
+pythonw clunkyclicker.pyw
+```
+
+**Build the exe:** run `build.bat`. It installs PyInstaller for your user if needed and writes `ClunkyClicker.exe` next to it, with the icon and the user guide bundled inside.
+
+ClunkyClicker is portable: settings, stats, macros and screenshots are stored next to the exe.
+
+## Documentation
+
+`README.html` is the full user guide with screenshots. It's also available in the app: press **F1** or use *User guide* in the tray menu.
+
+## Notes
+
+- Windows only.
+- Some games running as administrator only accept input from programs that also run as administrator.
+- Online games with anti-cheat may block or flag injected input. Use ClunkyClicker in single-player games.
+- Unsigned builds may trigger a SmartScreen warning (More info → Run anyway).
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `clunkyclicker.pyw` | The application (single file) |
+| `build.bat` | Builds `ClunkyClicker.exe` with PyInstaller |
+| `clunkyclicker.ico` | App / tray / exe icon |
+| `README.html` | User guide |
+| `docs/` | User-guide template and screenshots |
+| `versions/` | Source of earlier releases |

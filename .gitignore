@@ -1,0 +1,19 @@
+# Personal runtime data (created by the app next to the exe)
+settings.json
+stats.json
+stats.json.tmp
+macros/
+screenshots/
+
+# Private local project notes (kept on the developer's PC only)
+/README.md
+/RESUME.md
+/versions/*/README.html
+
+# Builds
+*.exe
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc

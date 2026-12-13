@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ClunkyClicker — README</title>
+<style>
+  :root { --ink:#1e2329; --muted:#5b6470; --line:#dfe3e8; --bg:#f7f8fa; --accent:#2a6fd6; --green:#2e9d4b; --orange:#d6812a; --purple:#8a4fc4; --red:#c0392b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.6 "Segoe UI", system-ui, sans-serif; color:var(--ink); background:var(--bg); }
+  header { background:#20252c; color:#fff; padding:36px 24px 28px; }
+  header .wrap { max-width:960px; margin:0 auto; }
+  header h1 { margin:0; font-size:34px; letter-spacing:.3px; }
+  header p { margin:6px 0 0; color:#c4cbd4; }
+  nav { position:sticky; top:0; background:#fff; border-bottom:1px solid var(--line); z-index:5; }
+  nav .wrap { max-width:960px; margin:0 auto; padding:8px 24px; display:flex; flex-wrap:wrap; gap:4px 18px; font-size:14px; }
+  nav a { color:var(--accent); text-decoration:none; }
+  nav a:hover { text-decoration:underline; }
+  main { max-width:960px; margin:0 auto; padding:8px 24px 60px; }
+  section { background:#fff; border:1px solid var(--line); border-radius:10px; padding:22px 26px; margin:22px 0; }
+  h2 { margin:0 0 10px; font-size:24px; }
+  h3 { margin:22px 0 6px; font-size:18px; }
+  p { margin:8px 0; }
+  ul, ol { margin:8px 0; padding-left:24px; }
+  li { margin:3px 0; }
+  figure { margin:16px 0; }
+  figure img { max-width:100%; border:1px solid var(--line); border-radius:8px; box-shadow:0 2px 10px rgba(0,0,0,.08); display:block; }
+  figcaption { color:var(--muted); font-size:14px; margin-top:6px; }
+  kbd { font:13px Consolas, monospace; background:#eef1f5; border:1px solid #cfd5dd; border-bottom-width:2px; border-radius:4px; padding:1px 6px; white-space:nowrap; }
+  code { font:14px Consolas, monospace; background:#eef1f5; padding:1px 5px; border-radius:4px; }
+  table { border-collapse:collapse; width:100%; margin:10px 0; font-size:15px; }
+  th, td { border:1px solid var(--line); padding:7px 10px; text-align:left; vertical-align:top; }
+  th { background:#f1f3f6; }
+  .note { border-left:4px solid var(--orange); background:#fff7ef; padding:10px 14px; border-radius:6px; margin:12px 0; }
+  .tip { border-left:4px solid var(--green); background:#f1faf3; padding:10px 14px; border-radius:6px; margin:12px 0; }
+  .pill { display:inline-block; color:#fff; font-weight:600; font-size:13px; padding:1px 9px; border-radius:20px; }
+  .g { background:var(--green); } .b { background:var(--accent); } .o { background:var(--orange); } .p { background:var(--purple); } .r { background:var(--red); }
+  .steps { counter-reset: s; list-style:none; padding-left:0; }
+  .steps li { counter-increment:s; position:relative; padding-left:38px; margin:10px 0; }
+  .steps li::before { content:counter(s); position:absolute; left:0; top:1px; width:26px; height:26px; border-radius:50%; background:var(--accent); color:#fff; font-weight:700; font-size:14px; display:flex; align-items:center; justify-content:center; }
+  footer { text-align:center; color:var(--muted); font-size:13px; padding:10px; }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <h1>ClunkyClicker</h1>
+  <p>Autoclicker · macro runner · mouse inverter · screenshot tool · keep-awake · game mode · lifetime click counter — for Windows</p>
+</div></header>
+<nav><div class="wrap">
+  <a href="#start">Getting started</a><a href="#status">Status bar</a><a href="#hotkeys">Hotkeys</a>
+  <a href="#clicker">Autoclicker</a><a href="#macro">Macros</a><a href="#invert">Invert mouse</a>
+  <a href="#shot">Screenshots</a><a href="#awake">Keep awake</a><a href="#game">Game mode</a><a href="#stats">Click stats</a><a href="#tray">Tray &amp; startup</a><a href="#theme">Light / dark</a><a href="#settings">Settings</a><a href="#perf">Performance</a><a href="#trouble">Troubleshooting</a>
+</div></nav>
+<main>
+
+<section id="start">
+  <h2>Getting started</h2>
+  <ol class="steps">
+    <li>Put <code>ClunkyClicker.exe</code> in a folder of its own (for example <code>C:\Tools\ClunkyClicker</code>) and double-click it. Nothing to install.</li>
+    <li>If Windows SmartScreen says "Windows protected your PC", click <b>More info → Run anyway</b>. That happens with any home-built program that isn't code-signed.</li>
+    <li>Leave the window open (minimize it if you like). Hotkeys work from anywhere, including while a game has focus.</li>
+    <li>Clicking the window's <b>X</b> hides ClunkyClicker to the <a href="#tray">system tray</a>, where it keeps running and counting clicks. To quit, right-click the tray icon and choose <b>Exit</b>. Your settings, macro and click stats are saved automatically.</li>
+    <li>Optional: tick <b>Start with Windows</b> on the Hotkeys &amp; settings tab so it's always running (quietly, in the tray).</li>
+  </ol>
+  <div class="tip"><b>Open this guide from the app any time:</b> press <kbd>F1</kbd> in the ClunkyClicker window, click <b>User guide (F1)</b> on the Hotkeys &amp; settings tab, or choose <b>User guide</b> from the tray icon's right-click menu.</div>
+  <div class="tip"><b>Emergency stop:</b> press the same hotkey again, or slam the mouse into the <b>top-left corner</b> of your main screen. The failsafe stops the autoclicker and any running macro.</div>
+</section>
+
+<section id="status">
+  <h2>The status bar</h2>
+  <figure><img src="{{statusbar}}" alt="Status bar"><figcaption>Gray means off. A colored box means that feature is active.</figcaption></figure>
+  <p>The five boxes across the top show what's running, and each one is also a button. <b>Click a box to toggle it.</b></p>
+  <table>
+    <tr><th>Box</th><th>Colour when on</th><th>Click it to…</th></tr>
+    <tr><td>Clicker</td><td><span class="pill g">green</span></td><td>Start/stop the autoclicker. It starts after a 2-second countdown, so move your mouse to the target.</td></tr>
+    <tr><td>Macro</td><td><span class="pill b">blue</span></td><td>Run/stop the macro. Also starts after a 2-second countdown.</td></tr>
+    <tr><td>Invert</td><td><span class="pill o">orange</span></td><td>Turn mouse inversion on/off instantly.</td></tr>
+    <tr><td>Awake</td><td><span class="pill p">purple</span></td><td>Turn keep-awake on/off.</td></tr>
+    <tr><td>Game mode</td><td><span class="pill r">red</span></td><td>Turn <a href="#game">Game mode</a> on/off (mutes the Windows key and accessibility shortcuts).</td></tr>
+  </table>
+  <p>The gray line under the boxes shows messages such as "Saved screenshot…", macro progress and failsafe stops.</p>
+  <h3>The click counter bar</h3>
+  <figure><img src="{{counterbar}}" alt="Click counter bar"><figcaption>Along the bottom of the window (example numbers). Click it to open the Click stats tab.</figcaption></figure>
+  <p>The dark bar at the bottom shows your lifetime click total, split into physical and virtual clicks, plus today's count. See <a href="#stats">Click stats</a>. At the far right it shows your current <b>screenshot hotkey</b> (e.g. "Screenshot: Scroll Lock"), since screenshots don't have a status box. Clicking it takes a screenshot.</p>
+</section>
+
+<section id="hotkeys">
+  <h2>Hotkeys</h2>
+  <table>
+    <tr><th>Default</th><th>Does</th></tr>
+    <tr><td><kbd>F6</kbd></td><td>Start / stop the autoclicker (instant, no countdown)</td></tr>
+    <tr><td><kbd>F7</kbd></td><td>Toggle mouse inversion</td></tr>
+    <tr><td><kbd>F8</kbd></td><td>Start / stop the macro</td></tr>
+    <tr><td><kbd>F9</kbd></td><td>Add a click step at the current cursor position to the macro</td></tr>
+    <tr><td><kbd>Scroll Lock</kbd></td><td>Take a screenshot</td></tr>
+    <tr><td><i>none</i></td><td>Toggle Game mode. No key is set by default; assign one if you want it.</td></tr>
+  </table>
+  <p><b>To change a hotkey:</b> go to the <a href="#settings">Hotkeys &amp; settings</a> tab, click <b>Change…</b> next to it, then press the new key. <kbd>Esc</kbd> cancels, and <kbd>Backspace</kbd> or <kbd>Delete</kbd> removes the hotkey (shown as NONE). If another ClunkyClicker hotkey already uses that key, the two swap automatically.</p>
+  <div class="tip">Lots of games use <kbd>F5</kbd>/<kbd>F9</kbd> for quick-save/quick-load and <kbd>F12</kbd> for Steam screenshots. Keys that games rarely touch are <kbd>Pause</kbd>, <kbd>Scroll Lock</kbd>, <kbd>Insert</kbd> and numpad keys like <kbd>NUM+</kbd> and <kbd>NUM*</kbd>.</div>
+  <p>ClunkyClicker never blocks a key. The game still receives it too.</p>
+</section>
+
+<section id="clicker">
+  <h2>Autoclicker</h2>
+  <figure><img src="{{autoclicker}}" alt="Autoclicker tab"></figure>
+  <h3>Click interval</h3>
+  <ul>
+    <li><b>Milliseconds between clicks</b> can be 1–500 (default 15 ms ≈ 67 clicks/second). The estimated rate per second, minute and hour is shown next to the box, handy for working out totals.</li>
+    <li><b>Random offset ± ms</b> varies each gap by up to that amount, so clicks look less robotic. <code>0</code> means perfectly even.</li>
+  </ul>
+  <h3>Click options</h3>
+  <ul>
+    <li><b>Button:</b> Left, Right or Middle.</li>
+    <li><b>Type:</b> Single or Double click.</li>
+    <li><b>Hold (ms):</b> how long each click is held down. Leave it at 0 unless a game misses very fast clicks; if it does, try 10–30.</li>
+  </ul>
+  <h3>Repeat</h3>
+  <ul>
+    <li><b>Until stopped</b> keeps clicking until you press <kbd>F6</kbd> again.</li>
+    <li><b>Stop after N clicks</b> stops by itself when it reaches the count.</li>
+    <li><b>Stop after … d / h / m / s</b> keeps clicking for that long, from a few seconds up to days (e.g. 1 d 2 h 0 m 0 s), then stops.</li>
+    <li>An estimate beside these shows how long the clicks will take, or how many clicks fit in the time.</li>
+  </ul>
+  <h3>Cursor position</h3>
+  <ul>
+    <li><b>Wherever the cursor is</b> clicks under the mouse, so you can move it around while it's clicking.</li>
+    <li><b>Move to fixed spot</b> jumps to the X/Y position before every click. Click <b>Pick spot (3 s)</b>, hover over the target, and after 3 seconds the position is filled in for you.</li>
+  </ul>
+  <h3>Running it</h3>
+  <p>Press <kbd>F6</kbd> to start instantly and <kbd>F6</kbd> again to stop. If you click <b>Start</b> or the status box instead, there's a 2-second countdown so the app doesn't click its own Stop button. The click count and the live clicks-per-second show next to the button.</p>
+</section>
+
+<section id="macro">
+  <h2>Macros</h2>
+  <figure><img src="{{macro}}" alt="Macro tab"><figcaption>An example macro: 500 clicks on one spot, 1 on another, a key press, then a small loop.</figcaption></figure>
+  <p>A macro is a list of steps run top to bottom. When it reaches the bottom it starts again from the top, as many times as <b>Repeat whole macro</b> says (<code>0</code> = forever).</p>
+
+  <h3>Fastest way to build one: Quick capture (F9)</h3>
+  <p>Example: click spot X 500 times, then spot Y once, and keep doing that.</p>
+  <ol class="steps">
+    <li>At the bottom of the Macro tab, set Quick capture to <b>Left, 500, clicks, every 15 ms</b>.</li>
+    <li>Hover the mouse over spot X and press <kbd>F9</kbd>. Step 1 is added.</li>
+    <li>Change the count to <b>1</b>, hover over spot Y and press <kbd>F9</kbd>. Step 2 is added.</li>
+    <li>Leave <b>Repeat whole macro</b> at <code>0</code> (forever) and press <kbd>F8</kbd> to run it. Press <kbd>F8</kbd> again to stop.</li>
+  </ol>
+
+  <h3>Clicking for a set time</h3>
+  <figure><img src="{{step_dialog}}" alt="Click step editor"><figcaption>A Click step set to keep clicking for 30 seconds. The line at the bottom estimates the rate and total.</figcaption></figure>
+  <p>Click and Key press steps can repeat by <b>Clicks</b> (a set number) or by <b>Seconds</b> (keep going for that long). Time is often easier to work out in clicker games, so a macro can read: <i>click here for 30 seconds → click there once → click here for 45 seconds → loop</i>.</p>
+  <ul>
+    <li>In the step editor, pick <b>Repeat by: Seconds</b> and type the time. Decimals like 2.5 are fine.</li>
+    <li>For Quick capture, switch the <b>clicks</b> box to <b>seconds</b>, and every <kbd>F9</kbd> step becomes a timed one.</li>
+    <li>The editor, the Quick capture row and the step list all show an estimate: clicks per second, and how many clicks a timed step makes or how long a counted step takes.</li>
+  </ul>
+
+  <h3>Step types</h3>
+  <table>
+    <tr><th>Step</th><th>What it does</th><th>Settings</th></tr>
+    <tr><td><b>Click</b></td><td>Clicks at a spot (or wherever the cursor is) a set number of times, or for a set number of seconds</td><td>X, Y, button, single/double, repeat by clicks/seconds, delay between clicks</td></tr>
+    <tr><td><b>Move</b></td><td>Moves the cursor without clicking</td><td>X, Y</td></tr>
+    <tr><td><b>Wait</b></td><td>Pauses</td><td>Milliseconds</td></tr>
+    <tr><td><b>Key press</b></td><td>Presses a keyboard key</td><td>Key name (<code>E</code>, <code>SPACE</code>, <code>ENTER</code>, <code>F5</code>, <code>NUM1</code>…), repeat by presses/seconds, delay, hold time</td></tr>
+    <tr><td><b>Scroll</b></td><td>Turns the mouse wheel</td><td>Notches (+ up / − down), repeat, delay</td></tr>
+    <tr><td><b>Loop back</b></td><td>Jumps back to an earlier step to repeat a block</td><td>Step # to jump to, total times to run the block</td></tr>
+  </table>
+
+  <h3>Editing</h3>
+  <ul>
+    <li><b>Add step</b> buttons insert a new step <i>after the selected one</i>, or at the end if nothing is selected. Click and Move steps start out at the cursor's current position, and the editor window has its own <b>Pick position (3 s)</b> button.</li>
+    <li><b>Double-click</b> a step (or use <b>Edit</b>) to change it. <b>Duplicate</b>, <b>Move up/down</b> and <b>Delete</b> work on the selected step; the <kbd>Delete</kbd> key works too.</li>
+    <li>You can't edit a macro while it's running. Stop it first.</li>
+  </ul>
+
+  <h3>How Loop back works</h3>
+  <p>In the example above, step 6 is "Loop back to step 5, run block 4× total". So step 5 (3 right-clicks) runs 4 times, then the macro moves past step 6. Loops can sit inside bigger loops, and the inner one resets each time the outer one comes round.</p>
+
+  <h3>Saving and loading</h3>
+  <p>The current macro is kept automatically between sessions. Use <b>Save…</b> / <b>Load…</b> to keep several macros as <code>.json</code> files. They go in the <code>macros</code> folder inside the ClunkyClicker folder by default. <b>Clear</b> empties the list after asking you to confirm.</p>
+  <p>While a macro runs, the message line shows the run number, the current step and the progress within that step.</p>
+</section>
+
+<section id="invert">
+  <h2>Invert mouse</h2>
+  <figure><img src="{{invert}}" alt="Invert mouse tab"></figure>
+  <p>This gives you inverted look controls in games that don't offer the option. Press <kbd>F7</kbd> (or click the Invert box) to turn it on and again to turn it off.</p>
+  <ul>
+    <li><b>Invert vertical (Y)</b> is on by default: pushing the mouse forward looks down.</li>
+    <li><b>Invert horizontal (X)</b> is there too if you ever need it.</li>
+    <li><b>Keep cursor away from screen edges</b>: only turn this on if looking up/down "sticks" in a particular game. Some games don't keep the hidden cursor centred, and this fixes that.</li>
+  </ul>
+  <div class="note">
+    <b>For a true 1:1 feel</b>, turn off Windows <i>Enhance pointer precision</i> (Settings → Bluetooth &amp; devices → Mouse → Additional mouse settings → Pointer Options) and leave pointer speed on the middle notch.<br><br>
+    <b>Turn it off before going back to the desktop.</b> While it's on, the normal Windows cursor is inverted too.<br><br>
+    If a game ignores it, right-click ClunkyClicker.exe → <b>Run as administrator</b>. Windows won't let a normal program send input to a game that's running as admin.<br><br>
+    Online games with kernel anti-cheat may block or flag injected input. It's safest in single-player games.
+  </div>
+</section>
+
+<section id="shot">
+  <h2>Screenshots</h2>
+  <figure><img src="{{screenshot}}" alt="Screenshot tab"></figure>
+  <h3>What to capture</h3>
+  <ul>
+    <li><b>Select area</b> (default): the screen dims and you drag a box around what you want. <kbd>Esc</kbd> or right-click cancels.</li>
+    <li><b>All screens</b> captures every monitor as one wide image.</li>
+    <li><b>Monitor 1, 2…</b> captures just that monitor. Your primary monitor is listed first, and the list updates if you plug in or remove a display.</li>
+  </ul>
+  <h3>Where it goes</h3>
+  <ul>
+    <li><b>Copy to clipboard</b>: paste straight into Discord, Teams, Paint, Word, email and so on.</li>
+    <li><b>Save PNG to folder</b>: the default is the <code>screenshots</code> folder inside the ClunkyClicker folder. Use <b>Browse…</b> to pick another folder and <b>Open folder</b> to see your shots. Files are named with the date and time, e.g. <code>ClunkyClicker_2026-11-27_17-14-25.png</code>.</li>
+    <li>You can tick either one or both.</li>
+  </ul>
+  <h3>Taking one</h3>
+  <p>Press <kbd>Scroll Lock</kbd> (or your chosen hotkey) or click <b>Take screenshot</b>. With <b>Hide ClunkyClicker while capturing</b> ticked, the app's own window is left out of the picture. The message line confirms where the shot went, and you'll hear a beep if beeps are on.</p>
+  <div class="note">In games running in <i>exclusive</i> fullscreen, the dimmed select-area overlay may not appear over the game. Use <b>All screens</b> or a single monitor there, or switch the game to borderless/windowed fullscreen.</div>
+</section>
+
+<section id="awake">
+  <h2>Keep awake</h2>
+  <p>This stops the PC from sleeping, blanking the screen, locking, or showing you as "Away" in chat apps. It's <b>off by default</b>. Turn it on with the checkbox on the Hotkeys &amp; settings tab or by clicking the <span class="pill p">Keep awake</span> status box.</p>
+  <ul>
+    <li><b>Nudge after N minutes idle</b> (default 5, can be 0.5–120). It only nudges once you've really been idle that long, so it never fights you while you're working.</li>
+    <li><b>Mouse wiggle (1 px and back)</b> (default): moves the mouse one pixel right and straight back. You won't notice it.</li>
+    <li><b>F15 key</b>: presses a real key that keyboards don't have and programs ignore.</li>
+    <li>Neither method types a character, so open SSH or terminal sessions are never disturbed.</li>
+    <li>While it's on, ClunkyClicker also tells Windows not to sleep or turn off the display.</li>
+  </ul>
+  <div class="note">On work-managed PCs, a company lock-screen policy can still lock the machine regardless. Follow your workplace's rules.</div>
+</section>
+
+<section id="game">
+  <h2>Game mode</h2>
+  <figure><img src="{{game}}" alt="Game mode tab"></figure>
+  <p>Game mode stops the keys that pop up Windows features in the middle of a game. Turn it on with the <b>Turn Game mode ON</b> button, the <span class="pill r">Game mode</span> box at the top, the tray menu, or a hotkey you assign. Tick what it should block:</p>
+  <table>
+    <tr><th>Option</th><th>What it stops</th></tr>
+    <tr><td>Windows key</td><td>Both Windows keys are swallowed: no Start menu popping up, no accidental Win+D, Win+Tab and so on.</td></tr>
+    <tr><td>Sticky Keys shortcut</td><td>Pressing Shift 5 times (the "Do you want to turn on Sticky Keys?" pop-up).</td></tr>
+    <tr><td>Filter Keys shortcut</td><td>Holding right Shift for 8 seconds.</td></tr>
+    <tr><td>Toggle Keys shortcut</td><td>Holding Num Lock for 5 seconds.</td></tr>
+    <tr><td>Mouse Keys shortcut</td><td>Left Alt + Left Shift + Num Lock.</td></tr>
+    <tr><td>High Contrast shortcut</td><td>Left Alt + Left Shift + Print Screen.</td></tr>
+  </table>
+  <ul>
+    <li>Only the <i>shortcuts</i> are muted. If you actually use Sticky Keys or another feature, it keeps working.</li>
+    <li>Changes last for the current Windows session only. Your original settings are put back exactly when Game mode turns off or ClunkyClicker exits, and at the latest when you sign out.</li>
+    <li>If Game mode was on when you closed ClunkyClicker, it turns back on next time it starts.</li>
+    <li><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Del</kbd> always works.</li>
+  </ul>
+</section>
+
+<section id="stats">
+  <h2>Click stats</h2>
+  <figure><img src="{{stats}}" alt="Click stats tab"><figcaption>The Click stats tab (example numbers).</figcaption></figure>
+  <p>Just for fun: ClunkyClicker counts <b>every mouse click on the PC</b> while it's running, whether the window is open or it's sitting in the tray. It doesn't matter which program you're clicking in.</p>
+  <table>
+    <tr><th>Line</th><th>What it counts</th></tr>
+    <tr><td><b>Physical</b></td><td>Clicks from your actual mouse (or any real mouse/trackpad).</td></tr>
+    <tr><td><b>Virtual: sent by ClunkyClicker</b></td><td>Clicks the autoclicker and macros sent.</td></tr>
+    <tr><td><b>Virtual: sent by other programs</b></td><td>Clicks injected by other software, such as other macro tools or remote-desktop apps.</td></tr>
+    <tr><td><b>Today</b> / <b>Best day</b></td><td>Today's total (with physical in brackets) and your busiest day so far.</td></tr>
+    <tr><td><b>Since ClunkyClicker started</b></td><td>Clicks since the app was last launched.</td></tr>
+    <tr><td><b>By button</b></td><td>Physical clicks per button: left, right, middle, back and forward (the side buttons).</td></tr>
+    <tr><td><b>By device</b></td><td>Physical clicks per mouse, trackpad or other pointing device, with its share and the last day it was used.</td></tr>
+  </table>
+  <h3>Clicks by device</h3>
+  <p>Every physical click is also credited to the device it came from. Swap mice, plug in a second one or use the laptop trackpad, and each gets its own line, while all of them still add to the overall <b>Physical</b> total.</p>
+  <ul>
+    <li>Names come from the device itself (for example "Razer Basilisk V3"). A device is identified by its USB vendor/product ID, so it stays the same line if you move it to a different USB port.</li>
+    <li><b>Logitech wireless mice:</b> Windows only sees the USB receiver, so ClunkyClicker asks the receiver (and, if needed, the mouse) which mouse is paired. This is a read-only query, the same one Logitech Options uses. The row then shows the mouse, e.g. <b>Logitech M705</b>, and is tracked by the mouse's own wireless ID, so it keeps its row even if you move it to another receiver.</li>
+    <li>Some cheaper mice only know themselves as "Wireless Mouse", even when asked directly (the M275 does this). Those show as <b>Logitech Wireless Mouse (ID 4091)</b>; double-click to name it.</li>
+    <li>Other brands' wireless receivers may still show the receiver's name. If two devices report the same name, ClunkyClicker adds their VID/PID so you can tell them apart.</li>
+    <li><b>Double-click a device to rename it</b>, e.g. "G502 – desk" or "MX Master – work". Leave the box blank to go back to the device's own name.</li>
+    <li>Clicks counted before v1.2 (when devices weren't tracked yet) show as <b>Unattributed</b>.</li>
+  </ul>
+  <p><b>How physical vs virtual works:</b> Windows tags every click with the device it came from. Real mice report a hardware ID; clicks sent by software don't have one. ClunkyClicker also marks its own clicks, so it can tell them apart from other programs'.</p>
+  <ul>
+    <li>Counting uses Windows' Raw Input. It only listens, so it never slows your mouse or adds lag.</li>
+    <li>Stats are kept in <code>stats.json</code> in the ClunkyClicker folder. They're saved every 30 seconds, when you exit, and when Windows shuts down.</li>
+    <li>Clicks made while ClunkyClicker isn't running can't be counted. Turn on <a href="#tray">Start with Windows</a> so none are missed.</li>
+    <li><b>Reset stats…</b> zeroes everything, after asking you to confirm.</li>
+  </ul>
+</section>
+
+<section id="tray">
+  <h2>System tray &amp; start with Windows</h2>
+  <p>ClunkyClicker puts an icon in the system tray (bottom-right, by the clock; it may be under the <b>^</b> arrow). Hover over it to see today's and lifetime clicks.</p>
+  <ul>
+    <li><b>Left-click</b> the icon to open the window.</li>
+    <li><b>Right-click</b> it for a menu: Show ClunkyClicker, User guide, Autoclicker running, Invert mouse, Keep awake, Game mode and <b>Exit</b>. A tick shows what's currently on.</li>
+    <li>The window's <b>X</b> hides it to the tray. The first time, a notification reminds you it's still running. To make X quit instead, untick <b>Window's X button hides to the tray</b> on the settings tab.</li>
+    <li>Only one copy runs at a time. Opening ClunkyClicker again just brings up the window of the one already running.</li>
+  </ul>
+  <h3>Start with Windows</h3>
+  <p>Tick <b>Start with Windows</b> on the Hotkeys &amp; settings tab and ClunkyClicker starts quietly in the tray every time you sign in, with no window popping up, so the click counter never misses a day. Untick it to remove it from startup. (It adds or removes a normal entry under your user's <i>Run</i> key, the same thing Task Manager's Startup tab shows. No admin rights needed.)</p>
+  <p>If you move the ClunkyClicker folder, just open it once from the new place and the startup entry updates itself.</p>
+</section>
+
+<section id="theme">
+  <h2>Light / dark appearance</h2>
+  <figure><img src="{{dark}}" alt="Dark mode"><figcaption>Dark mode (example numbers).</figcaption></figure>
+  <p>On the Hotkeys &amp; settings tab, <b>Appearance</b> can be:</p>
+  <ul>
+    <li><b>Match Windows</b> (default): follows your Windows light/dark app setting and switches by itself within a few seconds if you change it.</li>
+    <li><b>Light</b> or <b>Dark</b>: always that, whatever Windows is set to.</li>
+  </ul>
+  <p>The change applies instantly, including the window's title bar.</p>
+</section>
+
+<section id="settings">
+  <h2>Hotkeys &amp; settings tab</h2>
+  <figure><img src="{{settings}}" alt="Hotkeys and settings tab"></figure>
+  <ul>
+    <li><b>Hotkeys</b>: change any of the five. See <a href="#hotkeys">Hotkeys</a>.</li>
+    <li><b>Keep awake</b>: see <a href="#awake">Keep awake</a>.</li>
+    <li><b>Failsafe</b> (on by default): moving the mouse into the top-left corner stops the clicker and macros.</li>
+    <li><b>Beep</b>: a high beep when something turns on, a low beep when it turns off.</li>
+    <li><b>Keep this window on top</b>: ClunkyClicker stays above other windows.</li>
+    <li><b>Show tooltips after N ms</b>: hover over almost anything for a second and a short explanation pops up. Change the delay (100–5000 ms), or untick to turn tooltips off.
+      <figure><img src="{{tooltip}}" alt="Tooltip example"><figcaption>A tooltip after hovering over the click interval.</figcaption></figure></li>
+    <li><b>Appearance</b>: Match Windows, Light or Dark. See <a href="#theme">Light / dark</a>.</li>
+    <li><b>Precise timing at every speed</b> (off by default): at 10 ms and slower, ClunkyClicker sleeps between clicks, so each click may land up to about 1 ms late while the overall rate stays exact and CPU use is near zero. Tick this for sub-millisecond accuracy at every speed, at the cost of more CPU while clicking. Below 10 ms it's always precise.</li>
+    <li><b>Start with Windows</b> and <b>X button hides to the tray</b>: see <a href="#tray">Tray &amp; startup</a>.</li>
+  </ul>
+  <p>Everything is saved to <code>settings.json</code> in the ClunkyClicker folder when you close the app. Delete that file to go back to factory defaults.</p>
+  <div class="tip"><b>Portable:</b> ClunkyClicker keeps everything in its own folder: settings, saved macros (<code>macros\</code>) and screenshots (<code>screenshots\</code>). Nothing goes in AppData or the registry. Copy the whole folder to move it to another PC.</div>
+</section>
+
+<section id="perf">
+  <h2>How heavy is it?</h2>
+  <p>Measured on a typical 8-core gaming PC (v1.5):</p>
+  <table>
+    <tr><th>Situation</th><th>CPU</th><th>Notes</th></tr>
+    <tr><td>Sitting in the tray / window open</td><td>under 0.2% of one core</td><td>The window only redraws what changed; hidden, it barely wakes up.</td></tr>
+    <tr><td>Counting clicks while you move a 1000 Hz mouse</td><td>about 1% of one core</td><td>Listens to raw input only; never adds input lag.</td></tr>
+    <tr><td>Autoclicking at 15 ms (default)</td><td>about 0%</td><td>Sleeps between clicks; rate stays exactly 66.7/s.</td></tr>
+    <tr><td>Autoclicking at 5 ms</td><td>about 15% of one core</td><td>Below 10 ms it busy-waits the last moment for exact timing.</td></tr>
+    <tr><td>Autoclicking at 1 ms</td><td>one core busy</td><td>1,000 precisely timed clicks a second needs it.</td></tr>
+  </table>
+  <p>Memory: about 35 MB. Counts never overflow (they're unlimited-size numbers), and <code>stats.json</code> grows by only one short line per day.</p>
+</section>
+
+<section id="trouble">
+  <h2>Troubleshooting</h2>
+  <table>
+    <tr><th>Problem</th><th>Fix</th></tr>
+    <tr><td>Hotkeys or clicks don't work in one game</td><td>Run ClunkyClicker as administrator. Some games run elevated, and Windows blocks input from normal programs.</td></tr>
+    <tr><td>A game ignores clicks at very high speed</td><td>Raise the interval (e.g. 30–50 ms) or set <b>Hold</b> to 10–30 ms.</td></tr>
+    <tr><td>Clicker/macro ran away</td><td>Press its hotkey again, or slam the mouse into the top-left corner.</td></tr>
+    <tr><td>The Start button clicked itself</td><td>Use the hotkey, or move the mouse away during the 2-second countdown.</td></tr>
+    <tr><td>Inverted mouse feels too fast/slow or uneven</td><td>Turn off <i>Enhance pointer precision</i> and set pointer speed to the middle notch.</td></tr>
+    <tr><td>Looking up/down "sticks" while inverted</td><td>Tick <b>Keep cursor away from screen edges</b> on the Invert tab.</td></tr>
+    <tr><td>Hotkey clashes with a game's key</td><td>Change it on the Hotkeys &amp; settings tab.</td></tr>
+    <tr><td>Can't find the window after closing it</td><td>It's in the tray. Click the ClunkyClicker icon by the clock (check under the <b>^</b> arrow), or just open ClunkyClicker.exe again.</td></tr>
+    <tr><td>build.bat says it can't overwrite the .exe</td><td>ClunkyClicker is still running. build.bat normally closes it for you (<code>ClunkyClicker.exe --exit</code>); if that fails, right-click the tray icon → Exit and build again.</td></tr>
+    <tr><td>My mouse shows as a receiver or "Wireless Mouse"</td><td>Logitech receivers are asked which mouse is paired a couple of seconds after ClunkyClicker starts (the mouse may need to be awake). Some mice only report a generic name, and other brands may not answer at all. Double-click the row on the Click stats tab and give it a name.</td></tr>
+    <tr><td>Windows Defender flags the .exe</td><td>That's a false positive common with home-built Python programs. Allow it, or run <code>clunkyclicker.pyw</code> directly with Python.</td></tr>
+  </table>
+  <h3>Rebuilding from source</h3>
+  <p>The source code is <code>clunkyclicker.pyw</code> (Python 3, no extra packages). Double-click <code>build.bat</code> to rebuild <code>ClunkyClicker.exe</code> right in this folder. It first asks a running ClunkyClicker to save and exit, installs PyInstaller if needed, and cleans up its temporary build files afterwards. Start the new exe when it's done.</p>
+  <p><b>Command-line options:</b> <code>--tray</code> starts hidden in the tray (used by Start with Windows); <code>--exit</code> tells a running copy to save its stats and quit.</p>
+</section>
+
+</main>
+<footer>ClunkyClicker 1.5.1</footer>
+</body>
+</html>
