@@ -25,7 +25,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 APP = "ClunkyClicker"
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 
 if sys.platform != "win32":
     sys.exit("ClunkyClicker runs on Windows only.")
@@ -592,14 +592,16 @@ class InputHooks(threading.Thread):
         if code == 0:
             info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
             vk = info.vkCode
-            if vk in (0x5B, 0x5C) and not (info.flags & LLKHF_INJECTED):
+            ours = info.dwExtraInfo == MAGIC  # keys ClunkyClicker itself sent (macro key steps)
+            # Software keys from on-screen / touch keyboards count like real ones; only our own are ignored.
+            if vk in (0x5B, 0x5C) and not ours:
                 if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN) and self.block_win:
                     self.win_blocked.add(vk)
                     return 1
                 if wparam in (WM_KEYUP, WM_SYSKEYUP) and vk in self.win_blocked:
                     self.win_blocked.discard(vk)  # swallow the matching key-up too, so nothing gets stuck
                     return 1
-            if not (info.flags & LLKHF_INJECTED):
+            if not ours:
                 if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
                     if vk not in self.down:
                         self.down.add(vk)
@@ -1931,7 +1933,7 @@ TIPS_BY_TEXT = {
     # stats
     "Reset stats…": "Set every click count back to zero (asks first). This can't be undone.",
     # settings
-    "Change…": "Click, then press the key you want. Esc cancels. Backspace or Delete removes the hotkey.",
+    "Change…": "Click, then press the key you want (a real, on-screen or touch keyboard all work), or pick it from the list. Esc cancels; Backspace, Delete or 'No hotkey' removes it.",
     "Keep the PC from sleeping": "While ticked, ClunkyClicker gently nudges the mouse (or presses F15) after you've been idle, so the PC doesn't sleep, lock or show you as Away. Nothing is typed.",
     "Failsafe: slam": "Slam the mouse into the top-left corner of the main screen to stop the autoclicker or a running macro instantly.",
     "Beep when things turn on": "High beep when something turns on, low beep when it turns off.",
@@ -3262,9 +3264,80 @@ class App:
             self._update_counters()
             self.info("Click stats reset")
 
+    HOTKEY_LABELS = {"hk_clicker": "Start / stop autoclicker", "hk_invert": "Toggle mouse inversion",
+                     "hk_macro": "Start / stop macro", "hk_capture": "Add click step at cursor (macro)",
+                     "hk_shot": "Take screenshot", "hk_game": "Toggle Game mode"}
+
+    @staticmethod
+    def _picker_keys():
+        names = [f"F{i}" for i in range(1, 25)] + list("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        names += [f"NUM{i}" for i in range(10)] + ["NUM*", "NUM+", "NUM-", "NUM.", "NUM/"]
+        names += ["PAUSE", "SCROLLLOCK", "INSERT", "DELETE", "HOME", "END", "PAGEUP", "PAGEDOWN",
+                  "UP", "DOWN", "LEFT", "RIGHT", "SPACE", "ENTER", "TAB", "BACKSPACE", "CAPSLOCK", "NUMLOCK",
+                  "PRINTSCREEN", "`", "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/",
+                  "LSHIFT", "RSHIFT", "LCTRL", "RCTRL", "LALT", "RALT"]
+        return names
+
     def _begin_hotkey(self, key):
+        """Wait for a key press (real, on-screen or touch keyboard) and also offer a pick-list,
+        so the hotkey can be set with just a mouse or touchscreen."""
+        self._close_hotkey_picker()
         self.capturing_hotkey = key
         self.v_hk[key].set("press a key…")
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.title("Set hotkey")
+        win.resizable(False, False)
+        win.transient(self.root)
+        if self.root.attributes("-topmost"):
+            win.attributes("-topmost", True)
+        self._hk_picker = win
+        frm = ttk.Frame(win, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=f"Hotkey for: {self.HOTKEY_LABELS.get(key, key)}", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        ttk.Label(frm, wraplength=330, justify="left",
+                  text="Press the key you want now (a real, on-screen or touch keyboard all work), "
+                       "or pick it from the list:").pack(anchor="w", pady=(4, 6))
+        names = self._picker_keys()
+        cur = self.s.get(key, "NONE")
+        v = tk.StringVar(value=pretty_key(cur) if cur in names else pretty_key("F6"))
+        pretty_to_name = {pretty_key(n): n for n in names}
+        cb = ttk.Combobox(frm, textvariable=v, values=[pretty_key(n) for n in names], state="readonly", height=16, width=22)
+        cb.pack(anchor="w")
+        self._theme_popdowns(frm)
+        bf = ttk.Frame(frm)
+        bf.pack(anchor="e", pady=(10, 0))
+        ttk.Button(bf, text="Use this key",
+                   command=lambda: self._assign_hotkey(key, pretty_to_name.get(v.get()))).pack(side="left", padx=(0, 4))
+        ttk.Button(bf, text="No hotkey", command=lambda: self._assign_hotkey(key, "NONE")).pack(side="left", padx=(0, 4))
+        ttk.Button(bf, text="Cancel", command=lambda: self._assign_hotkey(key, None)).pack(side="left")
+        win.protocol("WM_DELETE_WINDOW", lambda: self._assign_hotkey(key, None))
+        place_near_cursor(win)
+        set_dark_titlebar(win, self.theme_dark)
+
+    def _close_hotkey_picker(self):
+        win = getattr(self, "_hk_picker", None)
+        self._hk_picker = None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+    def _assign_hotkey(self, key, name):
+        """name: a key name, "NONE" for no hotkey, or None to cancel."""
+        self.capturing_hotkey = None
+        self._close_hotkey_picker()
+        if name is None:
+            self.v_hk[key].set(self.s[key])
+            return
+        if name != "NONE":
+            for other, v in self.v_hk.items():  # swap if already in use
+                if other != key and v.get() == name:
+                    v.set(self.s[key])
+        self.v_hk[key].set(name)
+        self._snapshot()
+        self._apply_hotkeys()
 
     def _apply_hotkeys(self):
         self.hotkeys = {}
@@ -3304,19 +3377,12 @@ class App:
                     continue
                 if self.capturing_hotkey:
                     key = self.capturing_hotkey
-                    self.capturing_hotkey = None
                     if vk == 0x1B:  # Esc cancels
-                        self.v_hk[key].set(self.s[key])
+                        self._assign_hotkey(key, None)
                     elif vk in (0x08, 0x2E):  # Backspace / Delete: no hotkey
-                        self.v_hk[key].set("NONE")
+                        self._assign_hotkey(key, "NONE")
                     else:
-                        name = vk_name(vk)
-                        for other, v in self.v_hk.items():  # swap if already in use
-                            if other != key and v.get() == name:
-                                v.set(self.s[key])
-                        self.v_hk[key].set(name)
-                    self._snapshot()
-                    self._apply_hotkeys()
+                        self._assign_hotkey(key, vk_name(vk))
                     continue
                 fn = self.hotkeys.get(vk)
                 if fn:

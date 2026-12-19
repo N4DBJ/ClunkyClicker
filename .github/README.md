@@ -13,7 +13,7 @@ Pure Python 3 + Tkinter + Win32 (via `ctypes`). No third-party packages, and it 
 - **Keep awake:** stops sleep, lock and "Away" with a tiny idle nudge. It never types a character.
 - **Game mode:** mutes the Windows key and the Sticky/Filter/Toggle/Mouse Keys and High Contrast shortcuts for the current session, and restores them exactly afterwards.
 - **Click stats:** lifetime clicks split into physical vs virtual (sent by ClunkyClicker or by other programs), per button and per device. Logitech Unifying/Nano receivers are asked which mouse is paired.
-- **Quality of life:** system tray, start with Windows, single instance, global hotkeys, light/dark/match-Windows themes, tooltips, and a built-in user guide (F1).
+- **Quality of life:** system tray, start with Windows, single instance, global hotkeys (also from on-screen / touch keyboards, or picked from a list), light/dark/match-Windows themes, tooltips, and a built-in user guide (F1).
 - **Light on resources:** about 35 MB of RAM, ~0% CPU idle or clicking at 15 ms.
 
 ## Getting it
