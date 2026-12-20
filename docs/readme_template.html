@@ -130,6 +130,25 @@
   </ul>
   <h3>Running it</h3>
   <p>Press <kbd>F6</kbd> to start instantly and <kbd>F6</kbd> again to stop. If you click <b>Start</b> or the status box instead, there's a 2-second countdown so the app doesn't click its own Stop button. The click count and the live clicks-per-second show next to the button.</p>
+  <p>It won't start if the click spot is on ClunkyClicker's own window (it would just click its own buttons). Point at the app you want to click first. A hotkey or tray command that fires again within 0.3 seconds is ignored, so a bouncing key can't flip it on and off.</p>
+  <h3 id="maxrate">Find max rate</h3>
+  <p>Some apps can't keep up with very fast clicking. Instead of failing outright, they queue the clicks up: their memory grows, and after you stop they keep "clicking" for a second or more while they work through the backlog. Left long enough, that can crash them. <b>Find max rate…</b> (bottom right of the Autoclicker tab) finds the fastest speed a particular app really keeps up with.</p>
+  <ol>
+    <li>Set the Autoclicker's button and position the way you'll use it (at the cursor, or a fixed spot on the app).</li>
+    <li>Open <b>Find max rate…</b> and press <b>Start test (3 s)</b>. In cursor mode, hover over the app during the countdown and leave the mouse there.</li>
+    <li>ClunkyClicker measures the app at rest for 20 seconds, then clicks at 20, 10, 5, 3, 2 and 1 ms (Single), then 2 and 1 ms (Double). Each step lasts 60 seconds (adjustable), followed by a 15-second rest.</li>
+  </ol>
+  <p>For every step it shows:</p>
+  <ul>
+    <li><b>Clicks/s</b>: the rate actually sent.</li>
+    <li><b>Memory MB/min</b>: how fast the app's memory grows beyond what it does at rest. Steady growth means a backlog is building up.</li>
+    <li><b>Catch-up s</b>: how long the app stays busy after the clicks stop. This is the "it keeps going after I stop" effect. "&gt; rest" means it still hadn't caught up when the rest ended.</li>
+    <li><b>Busiest CPU %</b>: how busy the app's busiest process is (100% = one core flat out).</li>
+    <li><b>Window ms</b>: how quickly the app's window responds to Windows.</li>
+    <li><b>Result</b>: <i>keeps up</i>, <i>borderline</i> or <i>falling behind</i>.</li>
+  </ul>
+  <p>At the end it names the fastest setting that kept up, and <b>Use …</b> sets the Autoclicker to it. A full test takes about 10–12 minutes. With <i>Stop at the first step that falls behind</i> ticked (the default) it usually ends sooner. A text report is saved to the <code>diagnostics</code> folder. Moving the cursor off the app, the failsafe corner, the autoclicker hotkey, Stop, closing the test window or the app closing all end the test.</p>
+  <div class="note">The test can tell whether an app keeps up with the clicks, but not whether every click counts in the game. Some games quietly ignore clicks above a certain speed.</div>
 </section>
 
 <section id="macro">
@@ -359,7 +378,7 @@
     <tr><td>Can't find the window after closing it</td><td>It's in the tray. Click the ClunkyClicker icon by the clock (check under the <b>^</b> arrow), or just open ClunkyClicker.exe again.</td></tr>
     <tr><td>build.bat says it can't overwrite the .exe</td><td>ClunkyClicker is still running. build.bat normally closes it for you (<code>ClunkyClicker.exe --exit</code>); if that fails, right-click the tray icon → Exit and build again.</td></tr>
     <tr><td>My mouse shows as a receiver or "Wireless Mouse"</td><td>Logitech receivers are asked which mouse is paired a couple of seconds after ClunkyClicker starts (the mouse may need to be awake). Some mice only report a generic name, and other brands may not answer at all. Double-click the row on the Click stats tab and give it a name.</td></tr>
-    <tr><td>The game crashes or freezes after running a while</td><td>Very fast clicking (1 ms, Double = about 1,500–2,000 clicks a second) can be more than some games keep up with, and their memory keeps growing until they crash. Try Single instead of Double, or 4–10 ms, and turn off the game's own particles or effects if it has them. To find out for sure, turn on the <a href="#diag">Diagnostics log</a>.</td></tr>
+    <tr><td>The game crashes or freezes after running a while</td><td>Very fast clicking (1 ms, Double = about 1,500–2,000 clicks a second) can be more than some games keep up with, and their memory keeps growing until they crash. Run <a href="#maxrate">Find max rate</a> on the game to see the fastest speed it keeps up with, or try Single instead of Double, or 4–10 ms, and turn off the game's own particles or effects if it has them. The <a href="#diag">Diagnostics log</a> records what happened.</td></tr>
     <tr><td>Windows Defender flags the .exe</td><td>That's a false positive common with home-built Python programs. Allow it, or run <code>clunkyclicker.pyw</code> directly with Python.</td></tr>
   </table>
   <h3 id="diag">Diagnostics</h3>
@@ -378,6 +397,6 @@
 </section>
 
 </main>
-<footer>ClunkyClicker 1.5.3</footer>
+<footer>ClunkyClicker 1.5.4</footer>
 </body>
 </html>

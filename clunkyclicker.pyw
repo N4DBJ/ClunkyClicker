@@ -26,7 +26,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 APP = "ClunkyClicker"
-VERSION = "1.5.3"
+VERSION = "1.5.4"
 
 if sys.platform != "win32":
     sys.exit("ClunkyClicker runs on Windows only.")
@@ -725,7 +725,7 @@ class Worker:
             dur = time.perf_counter() - status.get("started", time.perf_counter())
             n = status.get("clicks", 0)
             DIAG.log("JOB", f"{status.get('kind', 'job')} ended after {fmt_secs(dur)}: {n:,} clicks "
-                            f"({n / max(dur, 0.001):,.0f}/s average); reason: {status.get('msg') or 'stopped by user'}")
+                            f"({n / max(dur, 0.001):,.0f}/s average); reason: {status.get('msg') or status.get('end_reason') or 'stopped by user'}")
 
     def stop(self):
         self.stop_evt.set()
@@ -1981,7 +1981,7 @@ class Watchdog(threading.Thread):
         w = self.app.worker
         st = w.status if w.running else {}
         clicks = st.get("clicks", 0)
-        rate = (clicks - prev.get("clicks", 0)) / dt if w.running and prev.get("job") == w.kind else None
+        rate = (clicks - prev.get("clicks", 0)) / dt if w.running and prev.get("job") == id(st) else None
         late_n = st.get("late_n", 0)
         late = (f"late avg {1000 * st.get('late_sum', 0) / late_n:.2f} ms max {1000 * st.get('late_max', 0):.1f} ms"
                 if late_n else "late -")
@@ -2014,7 +2014,7 @@ class Watchdog(threading.Thread):
                  f"job={w.kind if w.running else 'idle'} rate={'%.0f/s' % rate if rate is not None else '-'} {late} "
                  f"sendinput={calls} calls, {fails} refused | raw input {raw:.0f} events/s | {app_part} | "
                  f"system load={ms.dwMemoryLoad}% free={ms.ullAvailPhys // MB} MB commit_free={ms.ullAvailPageFile // MB} MB")
-        self.prev = {"t": now, "cpu": me.get("cpu", 0), "clicks": clicks, "job": w.kind if w.running else None,
+        self.prev = {"t": now, "cpu": me.get("cpu", 0), "clicks": clicks, "job": id(st) if w.running else None,
                      "fails": SEND_STATS["fails"], "calls": SEND_STATS["calls"], "raw": tray.raw_count}
 
 
@@ -2028,6 +2028,203 @@ def system_summary():
         f"RAM {ms.ullTotalPhys // 2 ** 30} GB, {ms.dwMemoryLoad}% in use",
         "Monitors: " + ", ".join(f"{w}x{h}{' (primary)' if p else ''}" for x, y, w, h, p in mons),
     ])
+
+
+# --------------------------------------------------------------------------------------
+# Rate test: find the fastest click rate an app keeps up with
+# --------------------------------------------------------------------------------------
+user32.SendMessageTimeoutW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM, wt.UINT, wt.UINT,
+                                       ctypes.POINTER(ctypes.c_size_t)]
+user32.SendMessageTimeoutW.restype = ctypes.c_size_t
+
+RATE_STEPS = [(20, False), (10, False), (5, False), (3, False), (2, False), (1, False), (2, True), (1, True)]
+
+
+def window_latency_ms(hwnd, timeout_ms=2000):
+    """How long the window's thread takes to answer an empty message (a hung window = timeout)."""
+    res = ctypes.c_size_t()
+    t = time.perf_counter()
+    ok = user32.SendMessageTimeoutW(hwnd, 0, 0, 0, 0x0002, timeout_ms, ctypes.byref(res))  # WM_NULL, SMTO_ABORTIFHUNG
+    return (time.perf_counter() - t) * 1000 if ok else float(timeout_ms)
+
+
+def root_window_at(x, y):
+    return user32.GetAncestor(user32.WindowFromPoint(POINT(int(x), int(y))), 2)
+
+
+def slope_per_min(points):
+    """Least-squares slope of [(t seconds, value)] in value per minute."""
+    if len(points) < 3:
+        return 0.0
+    n = len(points)
+    mt = sum(t for t, _ in points) / n
+    mv = sum(v for _, v in points) / n
+    den = sum((t - mt) ** 2 for t, _ in points)
+    return 60 * sum((t - mt) * (v - mv) for t, v in points) / den if den else 0.0
+
+
+def rate_verdict(mem_slope, lat_med, catchup):
+    """catchup: seconds the app stays busy after the clicks stop (its backlog of unprocessed clicks)."""
+    if catchup > 1.0 or mem_slope > 40 or lat_med > 250:
+        return "falling behind"
+    if catchup <= 0.4 and mem_slope <= 10 and lat_med < 50:
+        return "keeps up"
+    return "borderline"
+
+
+def catchup_seconds(rest, t_stop, idle_cpu, busy_cpu):
+    """First moment after t_stop that the busiest process has been back near idle for 0.5 s."""
+    thresh = idle_cpu + max(10.0, 0.25 * (busy_cpu - idle_cpu))
+    quiet_since = None
+    for t, _, cpu, _ in rest:
+        if cpu <= thresh:
+            if quiet_since is None:
+                quiet_since = t
+            if t - quiet_since >= 0.45:
+                return max(0.0, quiet_since - 0.25 - t_stop)
+        else:
+            quiet_since = None
+    return float("inf")
+
+
+class RateTest(threading.Thread):
+    """Runs the autoclicker at faster and faster settings on one app and measures, per step: how fast its memory
+    grows (a backlog of clicks it hasn't processed), how slowly its window answers, and how busy its busiest
+    process is. Results go to the UI through app.events as ("rt", payload)."""
+    BASELINE = 20
+    WARMUP = 10
+
+    def __init__(self, app, cfg, target, hwnd, steps, step_secs, rest_secs, stop_early):
+        super().__init__(daemon=True, name="ratetest")
+        self.app, self.cfg, self.target, self.hwnd = app, cfg, target, hwnd
+        self.steps, self.step_secs, self.rest_secs, self.stop_early = steps, step_secs, rest_secs, stop_early
+        self.abort_evt = threading.Event()
+        self.abort_reason = ""
+        self.results = []
+        self.baseline = {"slope": 0.0, "cpu": 0.0, "lat": 0.0}
+        self._prev_cpu = {}
+
+    def post(self, *payload):
+        self.app.events.put(("rt", payload))
+
+    def abort(self, reason):
+        if not self.abort_evt.is_set():
+            self.abort_reason = reason
+            self.abort_evt.set()
+
+    def _group(self):
+        return [p for p, n, _ in proc_snapshot() if n == self.target["exe"].lower()]
+
+    def _sample(self, t0):
+        """One second's worth: (t, private MB of the whole app, busiest process CPU %, window latency ms)."""
+        now = time.perf_counter()
+        priv, busiest = 0, 0.0
+        for pid in self._group():
+            m = proc_metrics(pid)
+            if not m:
+                continue
+            priv += m["priv"]
+            last = self._prev_cpu.get(pid)
+            if last:
+                busiest = max(busiest, 100 * (m["cpu"] - last[1]) / max(0.001, now - last[0]))
+            self._prev_cpu[pid] = (now, m["cpu"])
+        return now - t0, priv / 2 ** 20, busiest, window_latency_ms(self.hwnd)
+
+    def _check(self):
+        """Stop conditions checked every second; returns a reason or ''."""
+        if self.abort_evt.is_set():
+            return self.abort_reason or "stopped"
+        if not pid_alive(self.target["pid"]):
+            return f"{self.target['exe']} closed or crashed"
+        if not self.cfg["fixed"]:
+            pid = window_pid(root_window_at(*get_cursor()))
+            if pid and pid not in self._group():
+                return f"the cursor moved off {self.target['exe']}"
+        return ""
+
+    def _wait(self, secs, t0, samples, label, clicking, every=1.0):
+        end = time.perf_counter() + secs
+        while time.perf_counter() < end:
+            if self.abort_evt.wait(every):
+                return self.abort_reason or "stopped"
+            if clicking and not self.app.worker.running:  # failsafe corner or an error ended the clicker
+                return self.app.worker.status.get("msg") or "the clicker stopped"
+            why = self._check()
+            if why:
+                return why
+            samples.append(self._sample(t0))
+            self.post("status", f"{label}: {int(end - time.perf_counter())} s left")
+        return ""
+
+    def run(self):
+        try:
+            self._run()
+        except Exception as e:
+            DIAG.error("rate test")
+            self.abort_reason = f"error: {e}"
+        finally:
+            self.app.worker.status["end_reason"] = "rate test step"
+            self.app.worker.stop()
+            self.post("done", self.abort_reason)
+
+    def _run(self):
+        exe = self.target["exe"]
+        DIAG.log("RATETEST", f"start on {exe} (pid {self.target['pid']}): steps "
+                             f"{', '.join(f'{iv} ms {chr(68) if d else chr(83)}' for iv, d in self.steps)}, "
+                             f"{self.step_secs} s each, {self.rest_secs} s rest")
+        t0 = time.perf_counter()
+        base = []
+        self._sample(t0)  # prime CPU counters
+        why = self._wait(self.BASELINE, t0, base, "Measuring the app at rest", False)
+        if why:
+            self.abort_reason = why
+            return
+        self.baseline = {"slope": slope_per_min([(t, m) for t, m, _, _ in base]),
+                         "cpu": sum(c for _, _, c, _ in base) / len(base),
+                         "lat": sorted(l for *_, l in base)[len(base) // 2]}
+        self.post("baseline", self.baseline)
+        for i, (iv, dbl) in enumerate(self.steps):
+            name = f"{iv} ms {'Double' if dbl else 'Single'}"
+            cfg = dict(self.cfg, interval=iv, double=dbl, jitter=0, limit=0, limit_secs=0)
+            self.post("row", i, {"setting": name, "verdict": "testing…"})
+            self.app.worker.start("ratetest", run_clicker, cfg)
+            st = self.app.worker.status
+            samples = []
+            ts = time.perf_counter()
+            why = self._wait(self.step_secs, t0, samples, f"Step {i + 1}/{len(self.steps)} ({name})", True)
+            clicks = st.get("clicks", 0)
+            dur = time.perf_counter() - ts
+            st["end_reason"] = "rate test step"
+            self.app.worker.stop()
+            if why:
+                self.post("row", i, {"setting": name, "verdict": "stopped"})
+                self.abort_reason = why
+                return
+            warm = [s for s in samples if s[0] - (ts - t0) >= self.WARMUP] or samples
+            lats = sorted(l for *_, l in warm)
+            r = {"setting": name, "interval": iv, "double": dbl,
+                 "rate": clicks * (2 if dbl else 1) / max(dur, 0.001),
+                 "mem_slope": slope_per_min([(t, m) for t, m, _, _ in warm]) - self.baseline["slope"],
+                 "mem_end": warm[-1][1], "cpu": sum(c for _, _, c, _ in warm) / len(warm),
+                 "lat_med": lats[len(lats) // 2], "lat_max": lats[-1]}
+            rest = []
+            t_stop = time.perf_counter() - t0
+            why = self._wait(self.rest_secs, t0, rest, f"Resting after {name}", False, every=0.25)
+            r["recovered"] = r["mem_end"] - (rest[-1][1] if rest else r["mem_end"])
+            r["catchup"] = catchup_seconds(rest, t_stop, self.baseline["cpu"], r["cpu"])
+            r["verdict"] = rate_verdict(r["mem_slope"], r["lat_med"], r["catchup"])
+            self.results.append(r)
+            self.post("row", i, r)
+            DIAG.log("RATETEST", f"{name}: {r['rate']:,.0f} clicks/s, memory {r['mem_slope']:+.0f} MB/min, "
+                                 f"busiest process {r['cpu']:.0f}%, window answers in {r['lat_med']:.1f} ms "
+                                 f"(max {r['lat_max']:.0f}), catch-up {'longer than the rest' if r['catchup'] == float('inf') else '%.2f s' % r['catchup']}, "
+                                 f"recovered {r['recovered']:.0f} MB -> {r['verdict']}")
+            if why:
+                self.abort_reason = why
+                return
+            if self.stop_early and r["verdict"] == "falling behind":
+                self.abort_reason = "stopped at the first step that fell behind"
+                return
 
 
 _instance_mutex = None
@@ -2352,6 +2549,8 @@ TIPS_BY_TEXT = {
     "User guide (F1)": "Open the full ClunkyClicker guide (with screenshots) in your browser. F1 opens it from anywhere in this window, and it's in the tray menu too.",
     "Stop clicking if the app being clicked": "Safety: when the window you're autoclicking into closes or crashes, stop "
                                               "clicking, so the clicks don't land on whatever is underneath.",
+    "Find max rate": "Test which click speed the app under the cursor can keep up with: runs faster and faster steps "
+                     "and measures its memory, CPU and how long it takes to catch up after each one.",
     "Diagnostics log": "Writes a small troubleshooting log (diagnostics folder next to the app): click rate and timing, "
                        "memory of ClunkyClicker and of the app being clicked, freezes, errors and crashes. No names or paths.",
     "Save diagnostics…": "Bundle the diagnostics log, system info and settings (paths removed) into one .zip to send to "
@@ -2598,6 +2797,9 @@ class App:
         self.root.report_callback_exception = lambda et, ev, tb: DIAG.error("window callback", ev)
         threading.excepthook = lambda a: DIAG.error(f"thread {a.thread.name if a.thread else '?'}", a.exc_value)
         sys.excepthook = lambda et, ev, tb: DIAG.error("main", ev)
+        self._last_toggle = 0.0
+        self.ratetest = None
+        self.rt_win = None
         self.watchdog = Watchdog(self)
         self.watchdog.start()
         if DIAG.enabled:
@@ -2717,6 +2919,7 @@ class App:
         self.btn_click.pack(side="left", ipadx=20, ipady=4)
         self.lbl_count = ttk.Label(bf, text="", font=("Segoe UI", 10))
         self.lbl_count.pack(side="left", padx=12)
+        ttk.Button(bf, text="Find max rate…", command=self.open_rate_test).pack(side="right")
 
     def repeat_seconds(self):
         """Total of the days/hours/minutes/seconds boxes (at least 1 second)."""
@@ -2784,12 +2987,27 @@ class App:
             "precise": bool(self.v_precise.get()),
         }
 
-    def toggle_clicker(self):
+    def toggle_clicker(self, source="?"):
+        now = time.monotonic()
+        if now - self._last_toggle < 0.3:  # a key/menu firing repeatedly must not flip it on/off/on…
+            DIAG.log("TOGGLE", f"ignored a toggle from {source} {1000 * (now - self._last_toggle):.0f} ms after the previous one")
+            return
+        self._last_toggle = now
+        if self.ratetest is not None:
+            self.ratetest.abort(f"stopped from {source}")
+            return
         if self.worker.running and self.worker.kind == "clicker":
+            DIAG.log("TOGGLE", f"autoclicker stopped from {source}")
             self.worker.stop()
             self.feedback(False)
         else:
             cfg = self.clicker_cfg()
+            point = (cfg["x"], cfg["y"]) if cfg["fixed"] else get_cursor()
+            if window_pid(root_window_at(*point)) == os.getpid():
+                DIAG.log("TOGGLE", f"refused start from {source}: the click spot is on ClunkyClicker itself")
+                self.info("Not started: the click spot is on ClunkyClicker itself. Point at the app you want to click.")
+                return
+            DIAG.log("TOGGLE", f"autoclicker started from {source}")
             self.worker.start("clicker", run_clicker, cfg)
             self._job_started("clicker", (cfg["x"], cfg["y"]) if cfg["fixed"] else get_cursor(),
                               f"interval {cfg['interval']} ms, jitter {cfg['jitter']}, {cfg['button']} "
@@ -2802,11 +3020,11 @@ class App:
     def _ui_toggle_clicker(self):
         # Started from the button: give 2 s to move away so we don't click our own Stop button.
         if self.worker.running and self.worker.kind == "clicker":
-            self.toggle_clicker()
+            self.toggle_clicker("Start/Stop button")
             return
         def go(n):
             if n == 0:
-                self.toggle_clicker()
+                self.toggle_clicker("Start button (after countdown)")
             else:
                 self.info(f"Starting in {n}… (tip: use {self.v_hk['hk_clicker'].get()} to start instantly)")
                 self.root.after(1000, lambda: go(n - 1))
@@ -3012,6 +3230,9 @@ class App:
             messagebox.showerror(APP, f"Couldn't load macro:\n{e}")
 
     def toggle_macro(self):
+        if self.ratetest is not None:
+            self.ratetest.abort("stopped by the macro hotkey")
+            return
         if self.worker.running and self.worker.kind == "macro":
             self.worker.stop()
             self.feedback(False)
@@ -3503,6 +3724,200 @@ class App:
         if self.game_active:
             self.set_game(True, quiet=True)
 
+    # ---------------- rate test ----------------
+    def open_rate_test(self):
+        if self.rt_win is not None:
+            self.rt_win.deiconify()
+            self.rt_win.lift()
+            return
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.title("Find max rate")
+        win.transient(self.root)
+        if self.root.attributes("-topmost"):
+            win.attributes("-topmost", True)
+        self.rt_win = win
+        f = ttk.Frame(win, padding=12)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, wraplength=640, justify="left", text=(
+            "Finds the fastest click speed an app keeps up with. It clicks faster and faster in steps, using the "
+            "Autoclicker's button and position settings, and measures the app at each one: how fast its memory grows, "
+            "how long it stays busy catching up after the clicks stop, and how quickly its window responds. "
+            "Keep the cursor on the target (or use a fixed spot). Moving off it, the failsafe corner, the hotkey "
+            "or Stop end the test.")).pack(anchor="w")
+        opts = ttk.Frame(f)
+        opts.pack(anchor="w", pady=(8, 4))
+        self.v_rt_step = tk.StringVar(value=str(self.s.get("rt_step_secs", 60)))
+        self.v_rt_rest = tk.StringVar(value=str(self.s.get("rt_rest_secs", 15)))
+        self.v_rt_early = tk.BooleanVar(value=self.s.get("rt_stop_early", True))
+        ttk.Label(opts, text="Seconds per step").pack(side="left")
+        ttk.Spinbox(opts, from_=15, to=600, increment=15, textvariable=self.v_rt_step, width=5).pack(side="left", padx=(4, 12))
+        ttk.Label(opts, text="Rest between steps").pack(side="left")
+        ttk.Spinbox(opts, from_=5, to=120, increment=5, textvariable=self.v_rt_rest, width=5).pack(side="left", padx=(4, 12))
+        ttk.Checkbutton(opts, text="Stop at the first step that falls behind", variable=self.v_rt_early).pack(side="left")
+        cols = ("setting", "rate", "mem", "catchup", "cpu", "lat", "verdict")
+        heads = ("Setting", "Clicks/s", "Memory MB/min", "Catch-up s", "Busiest CPU %", "Window ms", "Result")
+        widths = (110, 75, 105, 80, 100, 80, 110)
+        tree = ttk.Treeview(f, columns=cols, show="headings", height=len(RATE_STEPS), selectmode="none")
+        for c, h, w_ in zip(cols, heads, widths):
+            tree.heading(c, text=h)
+            tree.column(c, width=w_, anchor="center")
+        tree.pack(fill="x", pady=(4, 4))
+        for iv, dbl in RATE_STEPS:
+            tree.insert("", "end", values=(f"{iv} ms {'Double' if dbl else 'Single'}", "", "", "", "", "", ""))
+        self.rt_tree = tree
+        self.rt_status = ttk.Label(f, text="Point at the app, then press Start test.", wraplength=640, justify="left")
+        self.rt_status.pack(anchor="w", pady=(4, 0))
+        self.rt_summary = ttk.Label(f, text="", wraplength=640, justify="left", font=("Segoe UI", 10, "bold"))
+        self.rt_summary.pack(anchor="w", pady=(4, 0))
+        bf = ttk.Frame(f)
+        bf.pack(anchor="e", pady=(10, 0))
+        self.rt_btn = ttk.Button(bf, text="Start test (3 s)", command=self._rt_start_stop)
+        self.rt_btn.pack(side="left", padx=(0, 4))
+        self.rt_use = ttk.Button(bf, text="Use fastest safe setting", state="disabled", command=self._rt_use_best)
+        self.rt_use.pack(side="left", padx=(0, 4))
+        ttk.Button(bf, text="Close", command=self._rt_close).pack(side="left")
+        win.protocol("WM_DELETE_WINDOW", self._rt_close)
+        self.rt_best = None
+        place_near_cursor(win)
+        set_dark_titlebar(win, self.theme_dark)
+
+    def _rt_close(self):
+        if self.ratetest is not None:
+            self.ratetest.abort("window closed")
+        if self.rt_win is not None:
+            self.rt_win.destroy()
+            self.rt_win = None
+
+    def _rt_start_stop(self):
+        if self.ratetest is not None:
+            self.ratetest.abort("Stop pressed")
+            return
+        if self.worker.running:
+            self.rt_status.config(text="Stop the autoclicker or macro first.")
+            return
+        self.s["rt_step_secs"] = clamp_int(self.v_rt_step, 15, 600, 60)
+        self.s["rt_rest_secs"] = clamp_int(self.v_rt_rest, 5, 120, 15)
+        self.s["rt_stop_early"] = bool(self.v_rt_early.get())
+        for item in self.rt_tree.get_children():
+            vals = self.rt_tree.item(item, "values")
+            self.rt_tree.item(item, values=(vals[0], "", "", "", "", "", ""))
+        self.rt_summary.config(text="")
+        self.rt_use.config(state="disabled")
+        self.rt_btn.config(text="Stop test")
+        cfg = dict(self.clicker_cfg())
+        self._rt_countdown(3 if not cfg["fixed"] else 0, cfg)
+
+    def _rt_countdown(self, n, cfg):
+        if self.rt_win is None or self.rt_btn.cget("text") != "Stop test" or self.ratetest is not None:
+            return
+        if n > 0:
+            self.rt_status.config(text=f"Hover over the app to test… {n}")
+            self.root.after(1000, lambda: self._rt_countdown(n - 1, cfg))
+            return
+        point = (cfg["x"], cfg["y"]) if cfg["fixed"] else get_cursor()
+        hwnd = root_window_at(*point)
+        target = describe_target(*point)
+        if not target:
+            self.rt_status.config(text="That spot is on ClunkyClicker (or nothing). Point at the app and try again.")
+            self.rt_btn.config(text="Start test (3 s)")
+            return
+        steps = list(RATE_STEPS)
+        self.ratetest = RateTest(self, cfg, target, hwnd, steps, self.s["rt_step_secs"], self.s["rt_rest_secs"],
+                                 self.s["rt_stop_early"])
+        self.rt_target = target
+        self.rt_status.config(text=f"Testing {target['exe']}…")
+        self.ratetest.start()
+
+    def _rt_event(self, payload):
+        kind = payload[0]
+        if kind == "done":
+            rt, self.ratetest = self.ratetest, None
+            self.feedback(False)
+            self._rt_finish(rt, payload[1])
+            return
+        if self.rt_win is None:
+            return
+        if kind == "status":
+            self.rt_status.config(text=payload[1])
+        elif kind == "baseline":
+            b = payload[1]
+            self.rt_status.config(text=f"At rest: memory {b['slope']:+.0f} MB/min, busiest process {b['cpu']:.0f}% CPU, "
+                                       f"window answers in {b['lat']:.1f} ms. Starting the steps…")
+        elif kind == "row":
+            i, r = payload[1], payload[2]
+            item = self.rt_tree.get_children()[i]
+            if "rate" in r:
+                cu = "> rest" if r["catchup"] == float("inf") else f"{r['catchup']:.2f}"
+                vals = (r["setting"], f"{r['rate']:,.0f}", f"{r['mem_slope']:+.0f}", cu, f"{r['cpu']:.0f}",
+                        f"{r['lat_med']:.1f}", r["verdict"])
+            else:
+                vals = (r["setting"], "", "", "", "", "", r["verdict"])
+            self.rt_tree.item(item, values=vals)
+
+    def _rt_finish(self, rt, reason):
+        results = rt.results if rt else []
+        ok = [r for r in results if r["verdict"] == "keeps up"]
+        self.rt_best = max(ok, key=lambda r: r["rate"]) if ok else None
+        exe = rt.target["exe"] if rt else "the app"
+        if self.rt_best:
+            b = self.rt_best
+            summary = (f"Fastest setting {exe} keeps up with: {b['setting']} (about {b['rate']:,.0f} clicks/s).")
+        elif results:
+            summary = f"{exe} didn't fully keep up even at the slowest step tested. Try slower than {results[0]['setting']}."
+        else:
+            summary = "No steps finished."
+        path = ""
+        if rt and results:
+            path = self._rt_save(rt, summary, reason)
+        DIAG.log("RATETEST", f"done ({reason or 'all steps finished'}): {summary}")
+        if self.rt_win is None:
+            if self.rt_best:
+                self.info(summary)
+            return
+        self.rt_btn.config(text="Start test (3 s)")
+        self.rt_use.config(state="normal" if self.rt_best else "disabled",
+                           text=f"Use {self.rt_best['setting']}" if self.rt_best else "Use fastest safe setting")
+        self.rt_summary.config(text=summary)
+        self.rt_status.config(text=(f"Test ended: {reason}. " if reason else "Test finished. ") +
+                                   (f"Results saved to diagnostics\\{os.path.basename(path)}" if path else ""))
+
+    def _rt_save(self, rt, summary, reason):
+        try:
+            os.makedirs(DIAG.dir, exist_ok=True)
+            exe = re.sub(r"[^A-Za-z0-9]+", "-", os.path.splitext(rt.target["exe"])[0]).strip("-") or "app"
+            path = os.path.join(DIAG.dir, time.strftime(f"rate-test-{exe}-%Y%m%d-%H%M%S.txt"))
+            b = rt.baseline
+            lines = [f"{APP} {VERSION} rate test: {rt.target['exe']}  ({time.strftime('%Y-%m-%d %H:%M')})",
+                     f"{rt.step_secs} s per step, {rt.rest_secs} s rest. Button {rt.cfg['button']}, "
+                     f"{'fixed spot' if rt.cfg['fixed'] else 'at cursor'}, hold {rt.cfg['hold']} ms.",
+                     f"At rest: memory {b['slope']:+.1f} MB/min, busiest process {b['cpu']:.0f}% CPU, window {b['lat']:.1f} ms.",
+                     "", f"{'Setting':<14}{'Clicks/s':>10}{'Mem MB/min':>12}{'Catch-up s':>12}{'CPU %':>8}"
+                         f"{'Window ms':>11}{'Max ms':>8}{'Recovered MB':>14}  Result"]
+            for r in rt.results:
+                cu = "  > rest" if r["catchup"] == float("inf") else f"{r['catchup']:.2f}"
+                lines.append(f"{r['setting']:<14}{r['rate']:>10,.0f}{r['mem_slope']:>+12.1f}{cu:>12}{r['cpu']:>8.0f}"
+                             f"{r['lat_med']:>11.1f}{r['lat_max']:>8.0f}{r['recovered']:>14.0f}  {r['verdict']}")
+            lines += ["", summary, f"Ended: {reason or 'all steps finished'}", "",
+                      "Memory MB/min: growth beyond what the app does at rest (a backlog of unprocessed clicks).",
+                      "Catch-up s: how long the app stayed busy after the clicks stopped.",
+                      "Keeps up = catch-up <= 0.4 s, memory <= 10 MB/min and window < 50 ms; falling behind = "
+                      "catch-up > 1 s, memory > 40 MB/min or window > 250 ms."]
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+            return path
+        except OSError:
+            DIAG.error("saving rate test results")
+            return ""
+
+    def _rt_use_best(self):
+        if not self.rt_best:
+            return
+        self.v_interval.set(str(self.rt_best["interval"]))
+        self.v_ctype.set("Double" if self.rt_best["double"] else "Single")
+        self._snapshot()
+        self.info(f"Autoclicker set to {self.rt_best['setting']}")
+
     # ---------------- diagnostics ----------------
     def _beat(self):
         self.heartbeat = time.monotonic()  # the watchdog thread treats a stale heartbeat as a frozen window
@@ -3832,7 +4247,8 @@ class App:
 
     def _apply_hotkeys(self):
         self.hotkeys = {}
-        actions = {"hk_clicker": self.toggle_clicker, "hk_invert": self.toggle_invert,
+        actions = {"hk_clicker": lambda: self.toggle_clicker(f"hotkey {self.v_hk['hk_clicker'].get()}"),
+                   "hk_invert": self.toggle_invert,
                    "hk_macro": self.toggle_macro, "hk_capture": self.capture_step,
                    "hk_shot": self.take_screenshot, "hk_game": self.toggle_game}
         for key, fn in actions.items():
@@ -3851,6 +4267,9 @@ class App:
                 if kind == "info":
                     self.info(vk)
                     continue
+                if kind == "rt":
+                    self._rt_event(vk)
+                    continue
                 if kind == "target_exit":
                     if self.worker.running and self.v_stop_target.get():
                         self.worker.status["msg"] = f"{vk} closed or crashed"
@@ -3865,7 +4284,7 @@ class App:
                     self.open_guide()
                     continue
                 if kind in ("show", "exit", "toggle_clicker", "toggle_invert", "toggle_awake", "toggle_game"):
-                    {"show": self.show_window, "exit": self.quit_app, "toggle_clicker": self.toggle_clicker,
+                    {"show": self.show_window, "exit": self.quit_app, "toggle_clicker": lambda: self.toggle_clicker("tray menu"),
                      "toggle_invert": self.toggle_invert, "toggle_awake": self.toggle_awake,
                      "toggle_game": self.toggle_game}[kind]()
                     if kind == "exit":
