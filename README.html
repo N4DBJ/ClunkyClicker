@@ -141,7 +141,7 @@
   <p>For every step it shows:</p>
   <ul>
     <li><b>Clicks/s</b>: the rate actually sent.</li>
-    <li><b>Memory MB/min</b>: how fast the app's memory grows beyond what it does at rest. Steady growth means a backlog is building up.</li>
+    <li><b>Memory MB/min</b>: how fast the app's memory grows beyond what it does at rest. Steady growth means a backlog is building up. It compares the low points after the app's own memory clean-ups, and anything within ±25 MB/min shows as <i>steady</i>. Longer steps give steadier numbers.</li>
     <li><b>Catch-up s</b>: how long the app stays busy after the clicks stop. This is the "it keeps going after I stop" effect. "&gt; rest" means it still hadn't caught up when the rest ended.</li>
     <li><b>Busiest CPU %</b>: how busy the app's busiest process is (100% = one core flat out).</li>
     <li><b>Window ms</b>: how quickly the app's window responds to Windows.</li>
@@ -397,6 +397,6 @@
 </section>
 
 </main>
-<footer>ClunkyClicker 1.5.4</footer>
+<footer>ClunkyClicker 1.5.5</footer>
 </body>
 </html>

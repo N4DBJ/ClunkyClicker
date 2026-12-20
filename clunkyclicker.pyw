@@ -24,9 +24,10 @@ import zlib
 import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
+import tkinter.font as tkfont
 
 APP = "ClunkyClicker"
-VERSION = "1.5.4"
+VERSION = "1.5.5"
 
 if sys.platform != "win32":
     sys.exit("ClunkyClicker runs on Windows only.")
@@ -2063,11 +2064,26 @@ def slope_per_min(points):
     return 60 * sum((t - mt) * (v - mv) for t, v in points) / den if den else 0.0
 
 
+def envelope_slope_per_min(points):
+    """Memory trend that ignores garbage-collection sawtooth: compare the lowest reading (the trough after a
+    clean-up) in the first half of the samples with the lowest in the second half. A real backlog lifts the
+    troughs; normal allocate-and-collect cycles shorter than half the step don't."""
+    if len(points) < 6:
+        return slope_per_min(points)
+    pts = sorted(points)
+    mid = (pts[0][0] + pts[-1][0]) / 2
+    a = [p for p in pts if p[0] < mid]
+    b = [p for p in pts if p[0] >= mid]
+    ta = sum(t for t, _ in a) / len(a)
+    tb = sum(t for t, _ in b) / len(b)
+    return 60 * (min(v for _, v in b) - min(v for _, v in a)) / max(tb - ta, 0.001)
+
+
 def rate_verdict(mem_slope, lat_med, catchup):
     """catchup: seconds the app stays busy after the clicks stop (its backlog of unprocessed clicks)."""
-    if catchup > 1.0 or mem_slope > 40 or lat_med > 250:
+    if catchup > 1.0 or mem_slope > 60 or lat_med > 250:
         return "falling behind"
-    if catchup <= 0.4 and mem_slope <= 10 and lat_med < 50:
+    if catchup <= 0.4 and mem_slope <= 25 and lat_med < 50:
         return "keeps up"
     return "borderline"
 
@@ -2179,7 +2195,7 @@ class RateTest(threading.Thread):
         if why:
             self.abort_reason = why
             return
-        self.baseline = {"slope": slope_per_min([(t, m) for t, m, _, _ in base]),
+        self.baseline = {"slope": envelope_slope_per_min([(t, m) for t, m, _, _ in base]),
                          "cpu": sum(c for _, _, c, _ in base) / len(base),
                          "lat": sorted(l for *_, l in base)[len(base) // 2]}
         self.post("baseline", self.baseline)
@@ -2204,7 +2220,7 @@ class RateTest(threading.Thread):
             lats = sorted(l for *_, l in warm)
             r = {"setting": name, "interval": iv, "double": dbl,
                  "rate": clicks * (2 if dbl else 1) / max(dur, 0.001),
-                 "mem_slope": slope_per_min([(t, m) for t, m, _, _ in warm]) - self.baseline["slope"],
+                 "mem_slope": envelope_slope_per_min([(t, m) for t, m, _, _ in warm]) - self.baseline["slope"],
                  "mem_end": warm[-1][1], "cpu": sum(c for _, _, c, _ in warm) / len(warm),
                  "lat_med": lats[len(lats) // 2], "lat_max": lats[-1]}
             rest = []
@@ -3757,7 +3773,9 @@ class App:
         ttk.Checkbutton(opts, text="Stop at the first step that falls behind", variable=self.v_rt_early).pack(side="left")
         cols = ("setting", "rate", "mem", "catchup", "cpu", "lat", "verdict")
         heads = ("Setting", "Clicks/s", "Memory MB/min", "Catch-up s", "Busiest CPU %", "Window ms", "Result")
-        widths = (110, 75, 105, 80, 100, 80, 110)
+        hfont = tkfont.nametofont("TkHeadingFont")
+        widths = [max(w_, hfont.measure(h) + 24) for h, w_ in
+                  zip(heads, (115, 80, 120, 95, 115, 95, 120))]
         tree = ttk.Treeview(f, columns=cols, show="headings", height=len(RATE_STEPS), selectmode="none")
         for c, h, w_ in zip(cols, heads, widths):
             tree.heading(c, text=h)
@@ -3849,7 +3867,8 @@ class App:
             item = self.rt_tree.get_children()[i]
             if "rate" in r:
                 cu = "> rest" if r["catchup"] == float("inf") else f"{r['catchup']:.2f}"
-                vals = (r["setting"], f"{r['rate']:,.0f}", f"{r['mem_slope']:+.0f}", cu, f"{r['cpu']:.0f}",
+                mem = "steady" if abs(r["mem_slope"]) <= 25 else f"{r['mem_slope']:+.0f}"
+                vals = (r["setting"], f"{r['rate']:,.0f}", mem, cu, f"{r['cpu']:.0f}",
                         f"{r['lat_med']:.1f}", r["verdict"])
             else:
                 vals = (r["setting"], "", "", "", "", "", r["verdict"])
@@ -3901,8 +3920,11 @@ class App:
             lines += ["", summary, f"Ended: {reason or 'all steps finished'}", "",
                       "Memory MB/min: growth beyond what the app does at rest (a backlog of unprocessed clicks).",
                       "Catch-up s: how long the app stayed busy after the clicks stopped.",
-                      "Keeps up = catch-up <= 0.4 s, memory <= 10 MB/min and window < 50 ms; falling behind = "
-                      "catch-up > 1 s, memory > 40 MB/min or window > 250 ms."]
+                      "Memory trend compares the low points after clean-ups in each half of the step, so normal garbage "
+                      "collection doesn't count; within +/-25 MB/min is shown as steady in the window. Longer steps give "
+                      "steadier memory numbers.",
+                      "Keeps up = catch-up <= 0.4 s, memory <= 25 MB/min and window < 50 ms; falling behind = "
+                      "catch-up > 1 s, memory > 60 MB/min or window > 250 ms."]
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write("\n".join(lines) + "\n")
             return path
