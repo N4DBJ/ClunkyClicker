@@ -27,7 +27,7 @@ from tkinter import ttk, filedialog, messagebox
 import tkinter.font as tkfont
 
 APP = "ClunkyClicker"
-VERSION = "1.5.7"
+VERSION = "1.5.8"
 
 if sys.platform != "win32":
     sys.exit("ClunkyClicker runs on Windows only.")
@@ -2094,7 +2094,7 @@ def catchup_seconds(rest, t_stop, idle_cpu, busy_cpu):
     there is nothing to catch up, and fade-out animations or the app's own timers must not count."""
     if busy_cpu - idle_cpu < 25:
         return 0.0
-    thresh = idle_cpu + 0.5 * (busy_cpu - idle_cpu)
+    thresh = max(idle_cpu + 0.5 * (busy_cpu - idle_cpu), idle_cpu + 20)  # fade-outs (~+10-15) never reach it
     quiet_since = None
     for t, _, cpu, _ in rest:
         if cpu <= thresh:
@@ -2114,9 +2114,10 @@ class RateTest(threading.Thread):
     BASELINE = 20
     WARMUP = 10
 
-    def __init__(self, app, cfg, target, hwnd, steps, step_secs, rest_secs, stop_early):
+    def __init__(self, app, cfg, target, hwnd, steps, step_secs, rest_secs, stop_early, runs=1):
         super().__init__(daemon=True, name="ratetest")
         self.app, self.cfg, self.target, self.hwnd = app, cfg, target, hwnd
+        self.runs = max(1, min(3, int(runs)))
         self.steps, self.step_secs, self.rest_secs, self.stop_early = steps, step_secs, rest_secs, stop_early
         self.abort_evt = threading.Event()
         self.abort_reason = ""
@@ -2203,59 +2204,90 @@ class RateTest(threading.Thread):
                          "cpu": sum(c for _, _, c, _ in base) / len(base),
                          "lat": sorted(l for *_, l in base)[len(base) // 2]}
         self.post("baseline", self.baseline)
-        i, retried = 0, False
+        i = 0
         while i < len(self.steps):
             iv, dbl = self.steps[i]
             name = f"{iv} ms {'Double' if dbl else 'Single'}"
-            cfg = dict(self.cfg, interval=iv, double=dbl, jitter=0, limit=0, limit_secs=0)
-            self.post("row", i, {"setting": name, "verdict": "re-checking…" if retried else "testing…"})
-            self.app.worker.start("ratetest", run_clicker, cfg)
-            st = self.app.worker.status
-            samples = []
-            ts = time.perf_counter()
-            why = self._wait(self.step_secs, t0, samples, f"Step {i + 1}/{len(self.steps)} ({name})", True)
-            clicks = st.get("clicks", 0)
-            dur = time.perf_counter() - ts
-            st["end_reason"] = "rate test step"
-            self.app.worker.stop()
-            if why:
-                self.post("row", i, {"setting": name, "verdict": "stopped"})
-                self.abort_reason = why
-                return
-            warm = [s for s in samples if s[0] - (ts - t0) >= self.WARMUP] or samples
-            lats = sorted(l for *_, l in warm)
-            r = {"setting": name, "interval": iv, "double": dbl,
-                 "rate": clicks * (2 if dbl else 1) / max(dur, 0.001),
-                 "mem_slope": envelope_slope_per_min([(t, m) for t, m, _, _ in warm]),
-                 "mem_end": warm[-1][1], "cpu": sum(c for _, _, c, _ in warm) / len(warm),
-                 "lat_med": lats[len(lats) // 2], "lat_max": lats[-1]}
-            rest = []
-            t_stop = time.perf_counter() - t0
-            why = self._wait(self.rest_secs, t0, rest, f"Resting after {name}", False, every=0.25)
-            r["recovered"] = r["mem_end"] - (rest[-1][1] if rest else r["mem_end"])
-            r["catchup"] = catchup_seconds(rest, t_stop, self.baseline["cpu"], r["cpu"])
-            r["verdict"] = rate_verdict(r["mem_slope"], r["lat_med"], r["catchup"])
-            if r["verdict"] == "falling behind" and not retried and not why:
-                DIAG.log("RATETEST", f"{name}: fell behind (catch-up {r['catchup']:.2f} s, memory "
-                                     f"{r['mem_slope']:+.0f} MB/min); repeating the step once to confirm")
-                retried = True
-                continue
-            if retried:
+            # runs per step: 1 = one run, a falling-behind result is repeated once to confirm; 2-3 = middle result
+            runs, confirm = self.runs, self.runs == 1
+            got = []
+            while len(got) < runs:
+                n = len(got) + 1
+                label = name + (f" (run {n}/{runs})" if runs > 1 else (" (2nd run)" if n > 1 else ""))
+                self.post("row", i, {"setting": name, "verdict": "re-checking…" if confirm and n > 1 else
+                                     (f"run {n}/{runs}…" if runs > 1 else "testing…")})
+                r, why = self._one_run(t0, i, iv, dbl, label)
+                if r is None:
+                    self.post("row", i, {"setting": name, "verdict": "stopped"})
+                    self.abort_reason = why
+                    return
+                got.append(r)
+                if why:
+                    break
+                if confirm and n == 1 and r["verdict"] == "falling behind":
+                    DIAG.log("RATETEST", f"{name}: fell behind; repeating the step once to confirm")
+                    runs = 2
+            if confirm and len(got) == 2:
+                r = got[1]  # the confirming run decides
                 r["setting"] = name + " (2nd run)"
-            retried = False
+            else:
+                r = self._middle(got, name)
             self.results.append(r)
             self.post("row", i, r)
-            DIAG.log("RATETEST", f"{name}: {r['rate']:,.0f} clicks/s, memory {r['mem_slope']:+.0f} MB/min, "
-                                 f"busiest process {r['cpu']:.0f}%, window answers in {r['lat_med']:.1f} ms "
-                                 f"(max {r['lat_max']:.0f}), catch-up {'longer than the rest' if r['catchup'] == float('inf') else '%.2f s' % r['catchup']}, "
-                                 f"recovered {r['recovered']:.0f} MB -> {r['verdict']}")
             if why:
                 self.abort_reason = why
                 return
             if self.stop_early and r["verdict"] == "falling behind":
-                self.abort_reason = "stopped at the first step that fell behind (confirmed by a second run)"
+                self.abort_reason = ("stopped at the first step that fell behind" +
+                                     (" (confirmed by a second run)" if confirm else f" (middle of {len(got)} runs)"))
                 return
             i += 1
+
+    @staticmethod
+    def _middle(got, name):
+        """Per-measurement middle value of 1-3 runs (median), with the verdict worked out from those."""
+        if len(got) == 1:
+            return got[0]
+        med = lambda k: sorted(g[k] for g in got)[len(got) // 2]
+        r = dict(got[0], setting=f"{name} (x{len(got)})")
+        for k in ("rate", "mem_slope", "mem_end", "cpu", "lat_med", "recovered", "catchup"):
+            r[k] = med(k)
+        r["lat_max"] = max(g["lat_max"] for g in got)
+        r["verdict"] = rate_verdict(r["mem_slope"], r["lat_med"], r["catchup"])
+        return r
+
+    def _one_run(self, t0, i, iv, dbl, label):
+        """One step: click for step_secs, then rest. Returns (result, reason-to-stop) or (None, reason)."""
+        cfg = dict(self.cfg, interval=iv, double=dbl, jitter=0, limit=0, limit_secs=0)
+        self.app.worker.start("ratetest", run_clicker, cfg)
+        st = self.app.worker.status
+        samples = []
+        ts = time.perf_counter()
+        why = self._wait(self.step_secs, t0, samples, f"Step {i + 1}/{len(self.steps)} {label}", True)
+        clicks = st.get("clicks", 0)
+        dur = time.perf_counter() - ts
+        st["end_reason"] = "rate test step"
+        self.app.worker.stop()
+        if why or not samples:
+            return None, why or "no measurements"
+        warm = [x for x in samples if x[0] - (ts - t0) >= self.WARMUP] or samples
+        lats = sorted(l for *_, l in warm)
+        r = {"setting": label, "interval": iv, "double": dbl,
+             "rate": clicks * (2 if dbl else 1) / max(dur, 0.001),
+             "mem_slope": envelope_slope_per_min([(t, m) for t, m, _, _ in warm]),
+             "mem_end": warm[-1][1], "cpu": sum(c for _, _, c, _ in warm) / len(warm),
+             "lat_med": lats[len(lats) // 2], "lat_max": lats[-1]}
+        rest = []
+        t_stop = time.perf_counter() - t0
+        why = self._wait(self.rest_secs, t0, rest, f"Resting after {label}", False, every=0.25)
+        r["recovered"] = r["mem_end"] - (rest[-1][1] if rest else r["mem_end"])
+        r["catchup"] = catchup_seconds(rest, t_stop, self.baseline["cpu"], r["cpu"])
+        r["verdict"] = rate_verdict(r["mem_slope"], r["lat_med"], r["catchup"])
+        cu = "longer than the rest" if r["catchup"] == float("inf") else "%.2f s" % r["catchup"]
+        DIAG.log("RATETEST", f"{label}: {r['rate']:,.0f} clicks/s, memory {r['mem_slope']:+.0f} MB/min, "
+                             f"busiest process {r['cpu']:.0f}%, window answers in {r['lat_med']:.1f} ms "
+                             f"(max {r['lat_max']:.0f}), catch-up {cu}, recovered {r['recovered']:.0f} MB -> {r['verdict']}")
+        return r, why
 
 
 _instance_mutex = None
@@ -3785,12 +3817,19 @@ class App:
         ttk.Spinbox(opts, from_=15, to=600, increment=15, textvariable=self.v_rt_step, width=5).pack(side="left", padx=(4, 12))
         ttk.Label(opts, text="Rest between steps").pack(side="left")
         ttk.Spinbox(opts, from_=5, to=120, increment=5, textvariable=self.v_rt_rest, width=5).pack(side="left", padx=(4, 12))
+        self.v_rt_runs = tk.StringVar(value=str(self.s.get("rt_runs", 1)))
+        ttk.Label(opts, text="Runs per step").pack(side="left")
+        sp_runs = ttk.Spinbox(opts, from_=1, to=3, increment=1, textvariable=self.v_rt_runs, width=3)
+        sp_runs.pack(side="left", padx=(4, 12))
+        self.tips.add(sp_runs, "1 = one run per step (a step that falls behind is run again to confirm). 2-3 = run every "
+                               "step that many times and use the middle result: steadier for noisy games, but the test "
+                               "takes 2-3 times as long.")
         ttk.Checkbutton(opts, text="Stop at the first step that falls behind", variable=self.v_rt_early).pack(side="left")
         cols = ("setting", "rate", "mem", "catchup", "cpu", "lat", "verdict")
         heads = ("Setting", "Clicks/s", "Memory MB/min", "Catch-up s", "Busiest CPU %", "Window ms", "Result")
         hfont = tkfont.nametofont("TkHeadingFont")
         widths = [max(w_, hfont.measure(h) + 24) for h, w_ in
-                  zip(heads, (115, 80, 120, 95, 115, 95, 120))]
+                  zip(heads, (160, 80, 120, 95, 115, 95, 120))]
         tree = ttk.Treeview(f, columns=cols, show="headings", height=len(RATE_STEPS), selectmode="none")
         for c, h, w_ in zip(cols, heads, widths):
             tree.heading(c, text=h)
@@ -3832,6 +3871,7 @@ class App:
         self.s["rt_step_secs"] = clamp_int(self.v_rt_step, 15, 600, 60)
         self.s["rt_rest_secs"] = clamp_int(self.v_rt_rest, 5, 120, 15)
         self.s["rt_stop_early"] = bool(self.v_rt_early.get())
+        self.s["rt_runs"] = clamp_int(self.v_rt_runs, 1, 3, 1)
         for item in self.rt_tree.get_children():
             vals = self.rt_tree.item(item, "values")
             self.rt_tree.item(item, values=(vals[0], "", "", "", "", "", ""))
@@ -3857,7 +3897,7 @@ class App:
             return
         steps = list(RATE_STEPS)
         self.ratetest = RateTest(self, cfg, target, hwnd, steps, self.s["rt_step_secs"], self.s["rt_rest_secs"],
-                                 self.s["rt_stop_early"])
+                                 self.s["rt_stop_early"], self.s["rt_runs"])
         self.rt_target = target
         self.rt_status.config(text=f"Testing {target['exe']}…")
         self.ratetest.start()
@@ -3893,6 +3933,9 @@ class App:
         results = rt.results if rt else []
         ok = [r for r in results if r["verdict"] == "keeps up"]
         self.rt_best = max(ok, key=lambda r: r["rate"]) if ok else None
+        if self.rt_best:
+            self.rt_best = dict(self.rt_best, setting=f"{self.rt_best['interval']} ms "
+                                                       f"{'Double' if self.rt_best['double'] else 'Single'}")
         exe = rt.target["exe"] if rt else "the app"
         if self.rt_best:
             b = self.rt_best
@@ -3924,14 +3967,14 @@ class App:
             path = os.path.join(DIAG.dir, time.strftime(f"rate-test-{exe}-%Y%m%d-%H%M%S.txt"))
             b = rt.baseline
             lines = [f"{APP} {VERSION} rate test: {rt.target['exe']}  ({time.strftime('%Y-%m-%d %H:%M')})",
-                     f"{rt.step_secs} s per step, {rt.rest_secs} s rest. Button {rt.cfg['button']}, "
+                     f"{rt.step_secs} s per step, {rt.rest_secs} s rest, {rt.runs} run(s) per step. Button {rt.cfg['button']}, "
                      f"{'fixed spot' if rt.cfg['fixed'] else 'at cursor'}, hold {rt.cfg['hold']} ms.",
                      f"At rest: memory {b['slope']:+.1f} MB/min, busiest process {b['cpu']:.0f}% CPU, window {b['lat']:.1f} ms.",
-                     "", f"{'Setting':<14}{'Clicks/s':>10}{'Mem MB/min':>12}{'Catch-up s':>12}{'CPU %':>8}"
+                     "", f"{'Setting':<22}{'Clicks/s':>10}{'Mem MB/min':>12}{'Catch-up s':>12}{'CPU %':>8}"
                          f"{'Window ms':>11}{'Max ms':>8}{'Recovered MB':>14}  Result"]
             for r in rt.results:
                 cu = "  > rest" if r["catchup"] == float("inf") else f"{r['catchup']:.2f}"
-                lines.append(f"{r['setting']:<14}{r['rate']:>10,.0f}{r['mem_slope']:>+12.1f}{cu:>12}{r['cpu']:>8.0f}"
+                lines.append(f"{r['setting']:<22}{r['rate']:>10,.0f}{r['mem_slope']:>+12.1f}{cu:>12}{r['cpu']:>8.0f}"
                              f"{r['lat_med']:>11.1f}{r['lat_max']:>8.0f}{r['recovered']:>14.0f}  {r['verdict']}")
             lines += ["", summary, f"Ended: {reason or 'all steps finished'}", "",
                       "Memory MB/min: how fast the app's memory grew during the step (steady growth = a backlog of unprocessed clicks).",
