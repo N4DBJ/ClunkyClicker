@@ -142,12 +142,12 @@
   <ul>
     <li><b>Clicks/s</b>: the rate actually sent.</li>
     <li><b>Memory MB/min</b>: how fast the app's memory grows during the step. Steady growth means a backlog is building up. It compares the low points after the app's own memory clean-ups, and anything within ±25 MB/min shows as <i>steady</i>. Longer steps give steadier numbers.</li>
-    <li><b>Catch-up s</b>: how long the app stays busy after the clicks stop. This is the "it keeps going after I stop" effect. "&gt; rest" means it still hadn't caught up when the rest ended.</li>
+    <li><b>Catch-up s</b>: how long the app stays busy after the clicks stop. This is the "it keeps going after I stop" effect. "&gt; rest" means it still hadn't caught up when the rest ended. It only counts while the app is still working hard, so the fade-out of the game's own animations doesn't count.</li>
     <li><b>Busiest CPU %</b>: how busy the app's busiest process is (100% = one core flat out).</li>
     <li><b>Window ms</b>: how quickly the app's window responds to Windows.</li>
     <li><b>Result</b>: <i>keeps up</i>, <i>borderline</i> or <i>falling behind</i>.</li>
   </ul>
-  <p>At the end it names the fastest setting that kept up, and <b>Use …</b> sets the Autoclicker to it. A full test takes about 10–12 minutes. With <i>Stop at the first step that falls behind</i> ticked (the default) it usually ends sooner. A text report is saved to the <code>diagnostics</code> folder. Moving the cursor off the app, the failsafe corner, the autoclicker hotkey, Stop, closing the test window or the app closing all end the test.</p>
+  <p>At the end it names the fastest setting that kept up, and <b>Use …</b> sets the Autoclicker to it. A full test takes about 10–12 minutes. With <i>Stop at the first step that falls behind</i> ticked (the default) it usually ends sooner. A step that falls behind is run a second time to confirm before the test stops. A text report is saved to the <code>diagnostics</code> folder. Moving the cursor off the app, the failsafe corner, the autoclicker hotkey, Stop, closing the test window or the app closing all end the test.</p>
   <div class="note">The test can tell whether an app keeps up with the clicks, but not whether every click counts in the game. Some games quietly ignore clicks above a certain speed.</div>
 </section>
 
@@ -397,6 +397,6 @@
 </section>
 
 </main>
-<footer>ClunkyClicker 1.5.6</footer>
+<footer>ClunkyClicker 1.5.7</footer>
 </body>
 </html>

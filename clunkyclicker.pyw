@@ -27,7 +27,7 @@ from tkinter import ttk, filedialog, messagebox
 import tkinter.font as tkfont
 
 APP = "ClunkyClicker"
-VERSION = "1.5.6"
+VERSION = "1.5.7"
 
 if sys.platform != "win32":
     sys.exit("ClunkyClicker runs on Windows only.")
@@ -2089,8 +2089,12 @@ def rate_verdict(mem_slope, lat_med, catchup):
 
 
 def catchup_seconds(rest, t_stop, idle_cpu, busy_cpu):
-    """First moment after t_stop that the busiest process has been back near idle for 0.5 s."""
-    thresh = idle_cpu + max(10.0, 0.25 * (busy_cpu - idle_cpu))
+    """How long after t_stop the busiest process kept working near its clicking load (a backlog), until it has
+    been below halfway between idle and that load for 0.75 s. At light load (under 25 points of CPU above idle)
+    there is nothing to catch up, and fade-out animations or the app's own timers must not count."""
+    if busy_cpu - idle_cpu < 25:
+        return 0.0
+    thresh = idle_cpu + 0.5 * (busy_cpu - idle_cpu)
     quiet_since = None
     for t, _, cpu, _ in rest:
         if cpu <= thresh:
@@ -2199,10 +2203,12 @@ class RateTest(threading.Thread):
                          "cpu": sum(c for _, _, c, _ in base) / len(base),
                          "lat": sorted(l for *_, l in base)[len(base) // 2]}
         self.post("baseline", self.baseline)
-        for i, (iv, dbl) in enumerate(self.steps):
+        i, retried = 0, False
+        while i < len(self.steps):
+            iv, dbl = self.steps[i]
             name = f"{iv} ms {'Double' if dbl else 'Single'}"
             cfg = dict(self.cfg, interval=iv, double=dbl, jitter=0, limit=0, limit_secs=0)
-            self.post("row", i, {"setting": name, "verdict": "testing…"})
+            self.post("row", i, {"setting": name, "verdict": "re-checking…" if retried else "testing…"})
             self.app.worker.start("ratetest", run_clicker, cfg)
             st = self.app.worker.status
             samples = []
@@ -2229,6 +2235,14 @@ class RateTest(threading.Thread):
             r["recovered"] = r["mem_end"] - (rest[-1][1] if rest else r["mem_end"])
             r["catchup"] = catchup_seconds(rest, t_stop, self.baseline["cpu"], r["cpu"])
             r["verdict"] = rate_verdict(r["mem_slope"], r["lat_med"], r["catchup"])
+            if r["verdict"] == "falling behind" and not retried and not why:
+                DIAG.log("RATETEST", f"{name}: fell behind (catch-up {r['catchup']:.2f} s, memory "
+                                     f"{r['mem_slope']:+.0f} MB/min); repeating the step once to confirm")
+                retried = True
+                continue
+            if retried:
+                r["setting"] = name + " (2nd run)"
+            retried = False
             self.results.append(r)
             self.post("row", i, r)
             DIAG.log("RATETEST", f"{name}: {r['rate']:,.0f} clicks/s, memory {r['mem_slope']:+.0f} MB/min, "
@@ -2239,8 +2253,9 @@ class RateTest(threading.Thread):
                 self.abort_reason = why
                 return
             if self.stop_early and r["verdict"] == "falling behind":
-                self.abort_reason = "stopped at the first step that fell behind"
+                self.abort_reason = "stopped at the first step that fell behind (confirmed by a second run)"
                 return
+            i += 1
 
 
 _instance_mutex = None
@@ -3898,6 +3913,7 @@ class App:
         self.rt_use.config(state="normal" if self.rt_best else "disabled",
                            text=f"Use {self.rt_best['setting']}" if self.rt_best else "Use fastest safe setting")
         self.rt_summary.config(text=summary)
+        self.rt_win.geometry("")  # grow to fit a two-line summary so the buttons stay visible
         self.rt_status.config(text=(f"Test ended: {reason}. " if reason else "Test finished. ") +
                                    (f"Results saved to diagnostics\\{os.path.basename(path)}" if path else ""))
 
@@ -3923,6 +3939,9 @@ class App:
                       "Memory trend compares the low points after clean-ups in each half of the step, so normal garbage "
                       "collection doesn't count; within +/-25 MB/min is shown as steady in the window. Longer steps give "
                       "steadier memory numbers.",
+                      "Catch-up only counts while the app stays at least halfway between idle and its clicking load, "
+                      "and is 0 at light load, so fade-out animations don't count. A step that falls behind is "
+                      "repeated once to confirm.",
                       "Keeps up = catch-up <= 0.6 s, memory <= 25 MB/min and window < 50 ms; falling behind = "
                       "catch-up > 1.5 s, memory > 60 MB/min or window > 250 ms.",
                       "The 'at rest' numbers are for reference only; they are not subtracted from the steps."]
