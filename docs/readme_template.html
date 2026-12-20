@@ -148,7 +148,12 @@
     <li><b>Result</b>: <i>keeps up</i>, <i>borderline</i> or <i>falling behind</i>.</li>
   </ul>
   <p>At the end it names the fastest setting that kept up, and <b>Use …</b> sets the Autoclicker to it. A full test takes about 10–12 minutes. With <i>Stop at the first step that falls behind</i> ticked (the default) it usually ends sooner. A step that falls behind is run a second time to confirm before the test stops. For games whose numbers jump around, set <b>Runs per step</b> to 2 or 3: every step is run that many times and the middle result is used (the test takes 2–3 times as long). A text report is saved to the <code>diagnostics</code> folder. Moving the cursor off the app, the failsafe corner, the autoclicker hotkey, Stop, closing the test window or the app closing all end the test.</p>
-  <div class="note">The test can tell whether an app keeps up with the clicks, but not whether every click counts in the game. Some games quietly ignore clicks above a certain speed.</div>
+  <p>The test works on any program: it measures whichever app's window is under the click spot, including every process that app runs under the same name. A few situations can make the results misleading:</p>
+  <ul>
+    <li><b>Games that ignore extra clicks.</b> The test can tell whether an app keeps up with the clicks, but not whether every click counts in the game. A game that quietly drops clicks above a certain speed never builds a backlog, so it shows <i>keeps up</i> at every step.</li>
+    <li><b>Games played in a web browser.</b> A browser game shares its processes with every other open tab, so the memory and CPU numbers include whatever else the browser is doing. Close other tabs first, or treat the results as rough.</li>
+    <li><b>Games running as administrator.</b> Windows blocks clicks from a normal program into a game running as admin. The clicks never arrive, so every step shows <i>keeps up</i>. If the game's own counter doesn't move during the test, run ClunkyClicker as administrator (right-click ClunkyClicker.exe → <b>Run as administrator</b>) and test again.</li>
+  </ul>
 </section>
 
 <section id="macro">

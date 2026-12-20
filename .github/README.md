@@ -7,7 +7,7 @@ Pure Python 3 + Tkinter + Win32 (via `ctypes`). No third-party packages, and it 
 ## Features
 
 - **Autoclicker:** 1–500 ms between clicks (default 15 ms ≈ 67/s), random offset, left/right/middle, single/double, hold time, stop after N clicks or after a set time (days/hours/minutes/seconds). Clicks wherever the cursor is, or at a fixed spot.
-- **Find max rate:** steps an app through faster and faster click speeds and measures its memory growth, CPU, window response and how long it takes to catch up afterwards, then names the fastest setting it really keeps up with.
+- **Find max rate:** steps an app through faster and faster click speeds and measures its memory growth, CPU, window response and how long it takes to catch up afterwards, then names the fastest setting it really keeps up with. (It can't see clicks a game silently ignores, browser games share processes with other tabs, and games running as administrator need ClunkyClicker run as administrator too; see the user guide.)
 - **Macros:** click (a number of times *or* for a number of seconds), move, wait, key press, scroll and nested loops. Quick-capture steps with a hotkey, see live rate estimates, save and load as JSON.
 - **Invert mouse:** flips vertical (and optionally horizontal) mouse movement for games that don't offer it.
 - **Screenshots:** drag-select an area, all screens or a single monitor; copy to the clipboard and/or save as PNG.
