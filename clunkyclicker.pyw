@@ -14,6 +14,7 @@ import ctypes.wintypes as wt
 import json
 import os
 import queue
+import shutil
 import random
 import re
 import struct
@@ -25,7 +26,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 APP = "ClunkyClicker"
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 
 if sys.platform != "win32":
     sys.exit("ClunkyClicker runs on Windows only.")
@@ -333,7 +334,10 @@ def set_cursor(x, y):
 
 def _send(*inputs):
     arr = (INPUT * len(inputs))(*inputs)
-    user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+    sent = user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
+    SEND_STATS["calls"] += 1
+    if sent != len(inputs):  # Windows refused it (e.g. an elevated window is in front)
+        SEND_STATS["fails"] += 1
 
 
 def _mouse_input(flags, dx=0, dy=0, data=0):
@@ -608,7 +612,7 @@ class InputHooks(threading.Thread):
                         try:
                             self.on_key(vk)
                         except Exception:
-                            pass
+                            DIAG.error("hotkey handler")
                 elif wparam in (WM_KEYUP, WM_SYSKEYUP):
                     self.down.discard(vk)
         return user32.CallNextHookEx(None, code, wparam, lparam)
@@ -703,7 +707,7 @@ class Worker:
         self.stop()
         self.stop_evt = threading.Event()
         self.kind = kind
-        self.status = {"clicks": 0, "msg": "", "started": time.perf_counter()}
+        self.status = {"clicks": 0, "msg": "", "started": time.perf_counter(), "kind": kind}
         self.thread = threading.Thread(target=self._wrap, args=(target, self.stop_evt, self.status) + args,
                                        daemon=True, name=kind)
         self.thread.start()
@@ -715,8 +719,13 @@ class Worker:
             target(stop_evt, status, *args)
         except Exception as e:  # surface errors in the status bar instead of dying silently
             status["msg"] = f"Error: {e}"
+            DIAG.error(f"{status.get('kind', 'job')} thread")
         finally:
             winmm.timeEndPeriod(1)
+            dur = time.perf_counter() - status.get("started", time.perf_counter())
+            n = status.get("clicks", 0)
+            DIAG.log("JOB", f"{status.get('kind', 'job')} ended after {fmt_secs(dur)}: {n:,} clicks "
+                            f"({n / max(dur, 0.001):,.0f}/s average); reason: {status.get('msg') or 'stopped by user'}")
 
     def stop(self):
         self.stop_evt.set()
@@ -751,6 +760,11 @@ def run_clicker(stop, st, cfg):
             nxt = now
         if not precise_wait(nxt, stop, precise):
             return
+        late = time.perf_counter() - nxt  # how late this click is (diagnostics)
+        st["late_sum"] = st.get("late_sum", 0) + late
+        st["late_n"] = st.get("late_n", 0) + 1
+        if late > st.get("late_max", 0):
+            st["late_max"] = late
 
 
 def run_macro(stop, st, steps, repeats, failsafe, precise_all=False):
@@ -951,6 +965,7 @@ DEFAULTS = {
     "hk_game": "NONE", "game_on": False, "game_win": True, "game_sticky": True, "game_filter": True,
     "game_toggle": True, "game_mouse": True, "game_contrast": True,
     "tips_on": True, "tips_delay": 1000, "precise_timing": False,
+    "diag_on": False, "stop_on_target_exit": True,
 }
 
 HOTKEY_KEYS = ["hk_clicker", "hk_invert", "hk_macro", "hk_capture", "hk_shot", "hk_game"]
@@ -1495,6 +1510,7 @@ class TrayCounter(threading.Thread):
         self.msg_exit = user32.RegisterWindowMessageW("ClunkyClicker.Exit")
         self.hicon = None
         self.dev_cache = {}
+        self.raw_count = 0
 
     # ---- tray icon ----
     def _nid(self, flags):
@@ -1550,6 +1566,7 @@ class TrayCounter(threading.Thread):
     def _raw(self, lparam):
         """One WM_INPUT. Called straight from the message loop, which is much cheaper than a
         window-procedure callback (a 1000 Hz mouse sends 1000 of these a second while moving)."""
+        self.raw_count += 1
         size = self._bufsize
         size.value = ctypes.sizeof(RAWINPUT)
         got = user32.GetRawInputData(lparam, RID_INPUT, self._bufref, ctypes.byref(size), self._hdr)
@@ -1601,8 +1618,9 @@ class TrayCounter(threading.Thread):
                 self._add_icon()
             elif msg == WM_ENDSESSION and wparam:
                 self.stats.save()
+                DIAG.log("INFO", "Windows is signing out / shutting down")
         except Exception:
-            pass
+            DIAG.error("tray / counter window")
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def run(self):
@@ -1632,7 +1650,7 @@ class TrayCounter(threading.Thread):
                 try:
                     raw(msg.lParam)
                 except Exception:
-                    pass
+                    DIAG.error("raw input (click counter)")
                 defproc(msg.hWnd, WM_INPUT, msg.wParam, msg.lParam)  # lets Windows clean up the raw input
                 continue
             user32.TranslateMessage(pmsg)
@@ -1647,6 +1665,369 @@ class TrayCounter(threading.Thread):
                 shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid(0)))
                 self.icon_ok = False
             user32.PostThreadMessageW(self.tid, WM_QUIT, 0, 0)
+
+
+# --------------------------------------------------------------------------------------
+# Diagnostics: optional log, freeze watchdog, target-app watch, health samples
+# --------------------------------------------------------------------------------------
+import collections  # noqa: E402
+import platform  # noqa: E402
+import subprocess  # noqa: E402
+import traceback  # noqa: E402
+import zipfile  # noqa: E402
+
+psapi = ctypes.WinDLL("psapi")
+
+
+class _PE32(ctypes.Structure):
+    _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wt.DWORD), ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD), ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
+                ("szExeFile", wt.WCHAR * 260)]
+
+
+class _PMC(ctypes.Structure):
+    _fields_ = [("cb", wt.DWORD), ("PageFaultCount", wt.DWORD)] + [(n, ctypes.c_size_t) for n in (
+        "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+        "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage", "PrivateUsage")]
+
+
+class _MSX(ctypes.Structure):
+    _fields_ = [("dwLength", wt.DWORD), ("dwMemoryLoad", wt.DWORD)] + [(n, ctypes.c_ulonglong) for n in (
+        "ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile", "ullTotalVirtual",
+        "ullAvailVirtual", "ullAvailExtendedVirtual")]
+
+
+kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+kernel32.Process32FirstW.argtypes = kernel32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(_PE32)]
+kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+kernel32.OpenProcess.restype = wt.HANDLE
+kernel32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+kernel32.GetProcessHandleCount.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+kernel32.GetProcessTimes.argtypes = [wt.HANDLE] + [ctypes.POINTER(wt.FILETIME)] * 4
+kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+kernel32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(_MSX)]
+psapi.GetProcessMemoryInfo.argtypes = [wt.HANDLE, ctypes.POINTER(_PMC), wt.DWORD]
+user32.GetGuiResources.argtypes = [wt.HANDLE, wt.DWORD]
+user32.GetGuiResources.restype = wt.DWORD
+user32.WindowFromPoint.argtypes = [POINT]
+user32.WindowFromPoint.restype = wt.HWND
+user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+user32.GetAncestor.restype = wt.HWND
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.GetForegroundWindow.restype = wt.HWND
+PROCESS_QUERY_LIMITED = 0x1000
+
+SEND_STATS = {"calls": 0, "fails": 0}  # SendInput calls that Windows refused (e.g. blocked by an elevated window)
+
+
+def proc_snapshot():
+    """[(pid, exe name lower-case, thread count)] for every process."""
+    snap = kernel32.CreateToolhelp32Snapshot(2, 0)
+    pe = _PE32()
+    pe.dwSize = ctypes.sizeof(_PE32)
+    out = []
+    try:
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            out.append((pe.th32ProcessID, pe.szExeFile.lower(), pe.cntThreads))
+            ok = kernel32.Process32NextW(snap, ctypes.byref(pe))
+    finally:
+        kernel32.CloseHandle(snap)
+    return out
+
+
+def proc_metrics(pid):
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED, False, pid)
+    if not h:
+        return None
+    try:
+        m = _PMC()
+        m.cb = ctypes.sizeof(_PMC)
+        psapi.GetProcessMemoryInfo(h, ctypes.byref(m), m.cb)
+        hc = wt.DWORD()
+        kernel32.GetProcessHandleCount(h, ctypes.byref(hc))
+        t = [wt.FILETIME() for _ in range(4)]
+        kernel32.GetProcessTimes(h, *[ctypes.byref(x) for x in t])
+        cpu = sum((x.dwHighDateTime << 32 | x.dwLowDateTime) for x in t[2:]) / 1e7
+        return {"ws": m.WorkingSetSize, "priv": m.PrivateUsage, "peak_ws": m.PeakWorkingSetSize,
+                "handles": hc.value, "gdi": user32.GetGuiResources(h, 0), "user": user32.GetGuiResources(h, 1), "cpu": cpu}
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def pid_alive(pid):
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED, False, pid)
+    if not h:
+        return False
+    try:
+        code = wt.DWORD()
+        return bool(kernel32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def pid_exe(pid):
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED, False, pid)
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(520)
+        n = wt.DWORD(520)
+        if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+            return os.path.basename(buf.value)  # file name only: no folders in the log
+        return ""
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def window_pid(hwnd):
+    pid = wt.DWORD()
+    if hwnd:
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
+def sys_memory():
+    ms = _MSX()
+    ms.dwLength = ctypes.sizeof(_MSX)
+    kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
+    return ms
+
+
+_HOME = os.path.expanduser("~")
+
+
+def scrub(text):
+    """Remove folder paths and user names so a diagnostics file is safe to share
+    (also catches JSON-escaped paths and any other drive path, keeping only the file name)."""
+    text = str(text)
+    for real, label in ((APP_DIR, "<app folder>"), (_HOME, "<home>")):
+        for form in (real, real.replace("\\", "\\\\"), real.replace("\\", "/")):
+            text = re.sub(re.escape(form), label.replace("\\", "\\\\"), text, flags=re.I)
+    text = re.sub(r"(?i)([A-Z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/))[^\\/\s\"']+", r"\1<user>", text)
+    # any other absolute folder path -> <folder>\name
+    return re.sub(r"(?i)\b[A-Z]:(?:\\{1,2}|/)(?:[^\\/\s\"'<>|*?:]+(?:\\{1,2}|/))+", r"<folder>\\", text)
+
+
+class Diagnostics:
+    """Optional troubleshooting log: diagnostics\\clunkyclicker-diag.log beside the app (5 MB, one old copy kept).
+    Only numbers, timings, exe names and error tracebacks; no window titles, paths or user names."""
+    MAX_BYTES = 5 * 2 ** 20
+
+    def __init__(self):
+        self.enabled = False
+        self.lock = threading.Lock()
+        self.dir = os.path.join(APP_DIR, "diagnostics")
+        self.path = os.path.join(self.dir, "clunkyclicker-diag.log")
+        self.recent_errors = collections.deque(maxlen=40)
+        self._last_err = {}
+
+    def log(self, kind, msg):
+        if not self.enabled:
+            return
+        t = time.time()
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t))}.{int(t * 1000) % 1000:03d} [{kind}] {scrub(msg)}\n"
+        with self.lock:
+            try:
+                os.makedirs(self.dir, exist_ok=True)
+                if os.path.exists(self.path) and os.path.getsize(self.path) > self.MAX_BYTES:
+                    os.replace(self.path, self.path + ".1")
+                with open(self.path, "a", encoding="utf-8") as f:
+                    f.write(line)
+            except OSError:
+                pass
+
+    def error(self, where, exc=None):
+        """Record an exception (rate-limited per place, so a repeating error can't flood the log)."""
+        tb = "".join(traceback.format_exception(exc)) if exc is not None else traceback.format_exc()
+        now = time.time()
+        last = self._last_err.get(where, (0, 0))
+        if now - last[0] < 10:
+            self._last_err[where] = (last[0], last[1] + 1)
+            return
+        suppressed = last[1]
+        self._last_err[where] = (now, 0)
+        text = f"{where}{f' (+{suppressed} more since last report)' if suppressed else ''}\n{tb.rstrip()}"
+        self.recent_errors.append(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {scrub(text)}")
+        self.log("ERROR", text)
+
+
+DIAG = Diagnostics()
+
+
+def describe_target(x, y):
+    """The app whose window is under (x, y): {pid, exe}, or None for ClunkyClicker itself / nothing."""
+    hwnd = user32.GetAncestor(user32.WindowFromPoint(POINT(int(x), int(y))), 2)  # GA_ROOT
+    pid = window_pid(hwnd)
+    if not pid or pid == os.getpid():
+        return None
+    exe = pid_exe(pid)
+    return {"pid": pid, "exe": exe} if exe else None
+
+
+class Watchdog(threading.Thread):
+    """Once a second: is the window still responding (freeze watchdog, with the main thread's stack),
+    is the app being clicked still alive, and (diagnostics on) a health sample every minute."""
+    SAMPLE_EVERY = 60
+
+    def __init__(self, app):
+        super().__init__(daemon=True, name="watchdog")
+        self.app = app
+        self.stall_since = None
+        self.last_stall_dump = 0
+        self.last_sample = 0
+        self.target = None          # {"pid", "exe", "group": set(pids)}
+        self.evlog_at = None
+        self.prev = {}              # counters at the previous sample
+        self.stop_evt = threading.Event()
+
+    def set_target(self, target):
+        if target:
+            target = dict(target, group={p for p, n, _ in proc_snapshot() if n == target["exe"].lower()}, last=None,
+                          checked=0)
+        self.target = target
+
+    def run(self):
+        main_id = threading.main_thread().ident
+        while not self.stop_evt.wait(1.0):
+            try:
+                self._tick(main_id)
+            except Exception:
+                DIAG.error("watchdog")
+
+    def _main_stack(self, main_id):
+        frame = sys._current_frames().get(main_id)
+        return "".join(traceback.format_stack(frame)).rstrip() if frame else "(no stack)"
+
+    def _tick(self, main_id):
+        now = time.monotonic()
+        gap = now - self.app.heartbeat
+        if gap > 120:  # PC was asleep (or the clock jumped): not a freeze
+            DIAG.log("INFO", f"resumed after {gap:.0f} s without a heartbeat (sleep/hibernate?)")
+            self.stall_since = None
+            self.app.heartbeat = now
+        elif gap > 2.5:
+            if self.stall_since is None:
+                self.stall_since = self.app.heartbeat
+                self.last_stall_dump = now
+                DIAG.log("FREEZE", f"window not responding for {gap:.1f} s; job={self._job()}; main thread is at:\n"
+                                   f"{self._main_stack(main_id)}")
+            elif now - self.last_stall_dump > 10:
+                self.last_stall_dump = now
+                DIAG.log("FREEZE", f"still not responding after {now - self.stall_since:.0f} s; main thread is at:\n"
+                                   f"{self._main_stack(main_id)}")
+        elif self.stall_since is not None:
+            DIAG.log("FREEZE", f"responding again after {now - self.stall_since:.1f} s")
+            self.stall_since = None
+        self._watch_target(now)
+        if self.evlog_at and now >= self.evlog_at:
+            self.evlog_at = None
+            self._log_crash_events()
+        if DIAG.enabled and now - self.last_sample >= self.SAMPLE_EVERY:
+            self.last_sample = now
+            self.sample()
+
+    def _job(self):
+        w = self.app.worker
+        return w.kind if w.running else "idle"
+
+    def _watch_target(self, now):
+        t = self.target
+        if not t:
+            return
+        if not self.app.worker.running:
+            self.target = None
+            return
+        if not pid_alive(t["pid"]):
+            DIAG.log("TARGET", f"{t['exe']} (pid {t['pid']}) EXITED while {self._job()} was running; "
+                               f"last sample: {t.get('last') or 'none yet'}")
+            self.target = None
+            self.evlog_at = now + 15  # give Windows Error Reporting a moment, then copy its events
+            self.app.events.put(("target_exit", t["exe"]))
+            return
+        if now - t["checked"] >= 5:  # helper processes (e.g. a game's renderer) appearing / disappearing
+            t["checked"] = now
+            cur = {p for p, n, _ in proc_snapshot() if n == t["exe"].lower()}
+            gone, new = t["group"] - cur, cur - t["group"]
+            if gone:
+                DIAG.log("TARGET", f"{t['exe']}: {len(gone)} helper process(es) exited (pids {sorted(gone)}); "
+                                   f"{len(cur)} remain")
+            if new:
+                DIAG.log("TARGET", f"{t['exe']}: {len(new)} new helper process(es) started (pids {sorted(new)})")
+            t["group"] = cur
+
+    def _log_crash_events(self):
+        """Copy recent Windows crash / hang reports (Application log) into the diagnostics log."""
+        try:
+            q = "*[System[(EventID=1000 or EventID=1001 or EventID=1002) and TimeCreated[timediff(@SystemTime) <= 180000]]]"
+            r = subprocess.run(["wevtutil", "qe", "Application", f"/q:{q}", "/f:text", "/c:6", "/rd:true"],
+                               capture_output=True, text=True, timeout=20, creationflags=0x08000000)
+            text = r.stdout.strip() or "(no crash or hang reports in the last 3 minutes)"
+            DIAG.log("WINDOWS", "recent Application crash/hang events:\n" + text[:6000])
+        except Exception:
+            DIAG.error("reading Windows event log")
+
+    def sample(self):
+        """One health line: ClunkyClicker, the job, the app being clicked (or the one in front), the system."""
+        now = time.monotonic()
+        snap = proc_snapshot()
+        threads = {p: th for p, _, th in snap}
+        me = proc_metrics(os.getpid()) or {}
+        prev = self.prev
+        dt = max(0.001, now - prev.get("t", now - self.SAMPLE_EVERY))
+        cpu_pct = 100 * (me.get("cpu", 0) - prev.get("cpu", me.get("cpu", 0))) / dt
+        w = self.app.worker
+        st = w.status if w.running else {}
+        clicks = st.get("clicks", 0)
+        rate = (clicks - prev.get("clicks", 0)) / dt if w.running and prev.get("job") == w.kind else None
+        late_n = st.get("late_n", 0)
+        late = (f"late avg {1000 * st.get('late_sum', 0) / late_n:.2f} ms max {1000 * st.get('late_max', 0):.1f} ms"
+                if late_n else "late -")
+        if w.running:
+            st["late_sum"] = st["late_n"] = st["late_max"] = 0
+        fails = SEND_STATS["fails"] - prev.get("fails", SEND_STATS["fails"])
+        calls = SEND_STATS["calls"] - prev.get("calls", SEND_STATS["calls"])
+        tray = self.app.tray
+        raw = (tray.raw_count - prev.get("raw", tray.raw_count)) / dt
+        # app being clicked, else the app in front
+        exe = (self.target or {}).get("exe") or pid_exe(window_pid(user32.GetForegroundWindow()))
+        grp = [p for p, n, _ in snap if exe and n == exe.lower()]
+        tot = {"ws": 0, "priv": 0, "handles": 0, "gdi": 0, "user": 0}
+        mx = 0
+        for p in grp:
+            m = proc_metrics(p)
+            if m:
+                for k in tot:
+                    tot[k] += m[k]
+                mx = max(mx, m["priv"])
+        ms = sys_memory()
+        MB = 2 ** 20
+        app_part = (f"app={exe or '-'} procs={len(grp)} private={tot['priv'] // MB} MB (largest {mx // MB} MB) "
+                    f"ws={tot['ws'] // MB} MB handles={tot['handles']} gdi={tot['gdi']} user={tot['user']}")
+        if self.target:
+            self.target["last"] = app_part
+        DIAG.log("SAMPLE",
+                 f"self ws={me.get('ws', 0) // MB} MB private={me.get('priv', 0) // MB} MB handles={me.get('handles', 0)} "
+                 f"gdi={me.get('gdi', 0)} user={me.get('user', 0)} threads={threads.get(os.getpid(), 0)} cpu={cpu_pct:.0f}% | "
+                 f"job={w.kind if w.running else 'idle'} rate={'%.0f/s' % rate if rate is not None else '-'} {late} "
+                 f"sendinput={calls} calls, {fails} refused | raw input {raw:.0f} events/s | {app_part} | "
+                 f"system load={ms.dwMemoryLoad}% free={ms.ullAvailPhys // MB} MB commit_free={ms.ullAvailPageFile // MB} MB")
+        self.prev = {"t": now, "cpu": me.get("cpu", 0), "clicks": clicks, "job": w.kind if w.running else None,
+                     "fails": SEND_STATS["fails"], "calls": SEND_STATS["calls"], "raw": tray.raw_count}
+
+
+def system_summary():
+    mons = list_monitors()
+    ms = sys_memory()
+    return "\n".join([
+        f"{APP} {VERSION}{' (exe)' if getattr(sys, 'frozen', False) else ' (source)'}",
+        f"Windows {platform.version()} ({platform.release()}), {platform.machine()}, {os.cpu_count()} logical CPUs",
+        f"Python {platform.python_version()}, Tk {tk.TkVersion}",
+        f"RAM {ms.ullTotalPhys // 2 ** 30} GB, {ms.dwMemoryLoad}% in use",
+        "Monitors: " + ", ".join(f"{w}x{h}{' (primary)' if p else ''}" for x, y, w, h, p in mons),
+    ])
 
 
 _instance_mutex = None
@@ -1697,21 +2078,46 @@ def set_startup(on):
                 pass
 
 
+_settings_backed_up = False
+
+
 def load_settings():
+    """Read settings.json (tolerates a byte-order mark). A file that exists but can't be read is set aside as
+    settings.json.unreadable-<time> instead of being silently replaced by defaults."""
     s = dict(DEFAULTS)
+    if not os.path.exists(CONFIG_FILE):
+        return s
     try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            s.update(json.load(f))
+        with open(CONFIG_FILE, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("not a settings object")
+        s.update(data)
     except Exception:
-        pass
+        try:
+            os.replace(CONFIG_FILE, CONFIG_FILE + time.strftime(".unreadable-%Y%m%d-%H%M%S"))
+        except OSError:
+            pass
     return s
 
 
 def save_settings(s):
+    """Atomic save; the previous good file is kept once per run as settings.json.bak."""
+    global _settings_backed_up
     try:
         os.makedirs(CONFIG_DIR, exist_ok=True)
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        if not _settings_backed_up and os.path.exists(CONFIG_FILE):
+            try:
+                with open(CONFIG_FILE, "r", encoding="utf-8-sig") as f:
+                    json.load(f)  # only back up a file that is valid
+                shutil.copyfile(CONFIG_FILE, CONFIG_FILE + ".bak")
+            except Exception:
+                pass
+            _settings_backed_up = True
+        tmp = CONFIG_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(s, f, indent=2)
+        os.replace(tmp, CONFIG_FILE)
     except Exception:
         pass
 
@@ -1944,6 +2350,12 @@ TIPS_BY_TEXT = {
                                      "overall rate stays exact and CPU use is near zero. On: sub-millisecond accuracy at "
                                      "every speed, at the cost of more CPU while clicking.",
     "User guide (F1)": "Open the full ClunkyClicker guide (with screenshots) in your browser. F1 opens it from anywhere in this window, and it's in the tray menu too.",
+    "Stop clicking if the app being clicked": "Safety: when the window you're autoclicking into closes or crashes, stop "
+                                              "clicking, so the clicks don't land on whatever is underneath.",
+    "Diagnostics log": "Writes a small troubleshooting log (diagnostics folder next to the app): click rate and timing, "
+                       "memory of ClunkyClicker and of the app being clicked, freezes, errors and crashes. No names or paths.",
+    "Save diagnostics…": "Bundle the diagnostics log, system info and settings (paths removed) into one .zip to send to "
+                         "whoever is helping you troubleshoot.",
     "Show tooltips": "Show these help pop-ups when you hover over things. Untick to turn them off.",
 }
 
@@ -2179,6 +2591,17 @@ class App:
         self.tray = TrayCounter(self.stats, lambda kind, payload: self.events.put((kind, payload)))
         self.tray.start()
         self.tray.ready.wait(3)
+        # diagnostics: heartbeat for the freeze watchdog, error capture, optional log
+        self.heartbeat = time.monotonic()
+        self._beat()
+        DIAG.enabled = bool(self.s.get("diag_on"))
+        self.root.report_callback_exception = lambda et, ev, tb: DIAG.error("window callback", ev)
+        threading.excepthook = lambda a: DIAG.error(f"thread {a.thread.name if a.thread else '?'}", a.exc_value)
+        sys.excepthook = lambda et, ev, tb: DIAG.error("main", ev)
+        self.watchdog = Watchdog(self)
+        self.watchdog.start()
+        if DIAG.enabled:
+            self._log_session_start()
         cur = get_startup()
         if cur and cur != startup_command():  # app folder moved: keep the startup entry pointing at us
             try:
@@ -2366,7 +2789,14 @@ class App:
             self.worker.stop()
             self.feedback(False)
         else:
-            self.worker.start("clicker", run_clicker, self.clicker_cfg())
+            cfg = self.clicker_cfg()
+            self.worker.start("clicker", run_clicker, cfg)
+            self._job_started("clicker", (cfg["x"], cfg["y"]) if cfg["fixed"] else get_cursor(),
+                              f"interval {cfg['interval']} ms, jitter {cfg['jitter']}, {cfg['button']} "
+                              f"{'double' if cfg['double'] else 'single'}, hold {cfg['hold']} ms, "
+                              f"{'fixed spot' if cfg['fixed'] else 'at cursor'}, limit "
+                              f"{cfg['limit'] or (fmt_secs(cfg['limit_secs']) if cfg['limit_secs'] else 'none')}, "
+                              f"precise {'on' if cfg['precise'] or cfg['interval'] < PRECISE_BELOW_MS else 'off'}")
             self.feedback(True)
 
     def _ui_toggle_clicker(self):
@@ -2593,6 +3023,9 @@ class App:
         reps = clamp_int(self.v_mrepeat, 0, 1_000_000, 0)
         self.worker.start("macro", run_macro, [dict(s) for s in self.macro], reps, self.v_failsafe.get(),
                           bool(self.v_precise.get()))
+        first = next((st for st in self.macro if st["type"] == "click" and not st.get("use_current")), None)
+        self._job_started("macro", (first["x"], first["y"]) if first else get_cursor(),
+                          f"{len(self.macro)} steps, repeat {reps or 'forever'}")
         self.feedback(True)
 
     def _ui_toggle_macro(self):
@@ -2700,6 +3133,15 @@ class App:
         self.v_precise = tk.BooleanVar(value=self.s.get("precise_timing", False))
         ttk.Checkbutton(g2, text="Precise timing at every speed (uses more CPU; below 10 ms it's always precise)",
                         variable=self.v_precise).pack(anchor="w", pady=(4, 0))
+        self.v_stop_target = tk.BooleanVar(value=self.s.get("stop_on_target_exit", True))
+        ttk.Checkbutton(g2, text="Stop clicking if the app being clicked closes or crashes",
+                        variable=self.v_stop_target).pack(anchor="w", pady=(4, 0))
+        rowd = ttk.Frame(g2)
+        rowd.pack(anchor="w", pady=(4, 0))
+        self.v_diag = tk.BooleanVar(value=self.s.get("diag_on", False))
+        ttk.Checkbutton(rowd, text="Diagnostics log (for troubleshooting)", variable=self.v_diag,
+                        command=self._toggle_diag).pack(side="left")
+        ttk.Button(rowd, text="Save diagnostics…", command=self.save_diagnostics).pack(side="left", padx=(10, 0))
         row2 = ttk.Frame(g2)
         row2.pack(anchor="w", pady=(4, 0))
         ttk.Checkbutton(row2, text="Show tooltips after", variable=self.v_tips).pack(side="left")
@@ -3061,6 +3503,55 @@ class App:
         if self.game_active:
             self.set_game(True, quiet=True)
 
+    # ---------------- diagnostics ----------------
+    def _beat(self):
+        self.heartbeat = time.monotonic()  # the watchdog thread treats a stale heartbeat as a frozen window
+        self.root.after(250, self._beat)
+
+    def _job_started(self, kind, point, details):
+        target = describe_target(*point)
+        self.watchdog.set_target(target)
+        DIAG.log("JOB", f"{kind} started: {details}; clicking into "
+                        f"{target['exe'] + ' (pid %d)' % target['pid'] if target else 'nothing tracked'}")
+
+    def _log_session_start(self):
+        keys = ("interval", "jitter", "button", "click_type", "hold", "repeat_mode", "pos_mode", "precise_timing",
+                "theme", "close_to_tray", "game_on", "awake", "stop_on_target_exit")
+        DIAG.log("START", system_summary().replace("\n", " | ") + " | settings: " +
+                 ", ".join(f"{k}={self.s.get(k)}" for k in keys))
+        self.watchdog.last_sample = 0  # first health sample right away
+
+    def _toggle_diag(self):
+        DIAG.enabled = bool(self.v_diag.get())
+        self._snapshot()
+        if DIAG.enabled:
+            self._log_session_start()
+            self.info(f"Diagnostics log on: {os.path.join('diagnostics', os.path.basename(DIAG.path))}")
+        else:
+            self.info("Diagnostics log off")
+
+    def save_diagnostics(self):
+        """Zip the log + system summary + settings (paths removed) into one file to send to whoever helps."""
+        os.makedirs(DIAG.dir, exist_ok=True)
+        path = os.path.join(DIAG.dir, time.strftime(f"{APP}-diagnostics-%Y%m%d-%H%M%S.zip"))
+        settings = {k: v for k, v in self.s.items() if k not in ("macro",)}
+        sn = self.stats.snapshot()
+        summary = {k: sn[k] for k in ("total", "physical", "virtual", "clunky", "other", "today", "since")}
+        summary["devices"] = {(dv.get("alias") or dv["name"]): dv["clicks"] for dv in sn["devices"].values()}
+        try:
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr("system.txt", scrub(system_summary()) + "\n")
+                z.writestr("settings.json", scrub(json.dumps(settings, indent=2)))
+                z.writestr("click-stats.json", json.dumps(summary, indent=2))
+                z.writestr("recent-errors.txt", "\n\n".join(DIAG.recent_errors) or "(none)")
+                for f in (DIAG.path, DIAG.path + ".1"):
+                    if os.path.exists(f):
+                        z.write(f, os.path.basename(f))
+            subprocess.Popen(["explorer", "/select,", path])
+            self.info(f"Saved {os.path.basename(path)}")
+        except OSError as e:
+            messagebox.showerror(APP, f"Couldn't save diagnostics:\n{e}")
+
     # ---------------- appearance ----------------
     def theme_mode(self):
         label = self.v_theme.get()
@@ -3360,6 +3851,13 @@ class App:
                 if kind == "info":
                     self.info(vk)
                     continue
+                if kind == "target_exit":
+                    if self.worker.running and self.v_stop_target.get():
+                        self.worker.status["msg"] = f"{vk} closed or crashed"
+                        self.worker.stop()
+                        self.feedback(False)
+                        self.info(f"Stopped clicking: {vk} closed or crashed")
+                    continue
                 if kind == "probe":
                     self.probe_devices()
                     continue
@@ -3483,7 +3981,8 @@ class App:
                 "theme": self.theme_mode(),
                 "game_on": self.game_active,
                 **{f"game_{k}": bool(v.get()) for k, v in self.v_game.items()},
-                "tips_on": bool(self.v_tips.get()), "precise_timing": bool(self.v_precise.get()), "tips_delay": clamp_int(self.v_tips_delay, 100, 5000, 1000),
+                "tips_on": bool(self.v_tips.get()), "precise_timing": bool(self.v_precise.get()),
+                "diag_on": bool(self.v_diag.get()), "stop_on_target_exit": bool(self.v_stop_target.get()), "tips_delay": clamp_int(self.v_tips_delay, 100, 5000, 1000),
             })
             try:
                 s["awake_minutes"] = max(0.5, min(120.0, float(self.v_awake_min.get())))
@@ -3519,6 +4018,8 @@ class App:
         self.root.focus_force()
 
     def quit_app(self):
+        DIAG.log("INFO", "ClunkyClicker exiting")
+        self.watchdog.stop_evt.set()
         self.worker.stop()
         if self.inverting:
             self.hooks.set_inversion(False)

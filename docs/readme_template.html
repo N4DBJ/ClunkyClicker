@@ -323,9 +323,11 @@
       <figure><img src="{{tooltip}}" alt="Tooltip example"><figcaption>A tooltip after hovering over the click interval.</figcaption></figure></li>
     <li><b>Appearance</b>: Match Windows, Light or Dark. See <a href="#theme">Light / dark</a>.</li>
     <li><b>Precise timing at every speed</b> (off by default): at 10 ms and slower, ClunkyClicker sleeps between clicks, so each click may land up to about 1 ms late while the overall rate stays exact and CPU use is near zero. Tick this for sub-millisecond accuracy at every speed, at the cost of more CPU while clicking. Below 10 ms it's always precise.</li>
+    <li><b>Stop clicking if the app being clicked closes or crashes</b> (on by default): when you start the autoclicker or a macro, ClunkyClicker notes which program's window is under the click spot. If that program exits, clicking stops, so clicks don't land on whatever is underneath (your desktop, another app).</li>
+    <li><b>Diagnostics log</b> (off by default) and <b>Save diagnostics…</b>: see <a href="#diag">Diagnostics</a>.</li>
     <li><b>Start with Windows</b> and <b>X button hides to the tray</b>: see <a href="#tray">Tray &amp; startup</a>.</li>
   </ul>
-  <p>Everything is saved to <code>settings.json</code> in the ClunkyClicker folder when you close the app. Delete that file to go back to factory defaults.</p>
+  <p>Everything is saved to <code>settings.json</code> in the ClunkyClicker folder when you close the app, and the previous version is kept as <code>settings.json.bak</code>. Delete <code>settings.json</code> to go back to factory defaults. If the file ever gets damaged, ClunkyClicker renames it to <code>settings.json.unreadable-…</code> instead of overwriting it, so you can rename <code>settings.json.bak</code> back.</p>
   <div class="tip"><b>Portable:</b> ClunkyClicker keeps everything in its own folder: settings, saved macros (<code>macros\</code>) and screenshots (<code>screenshots\</code>). Nothing goes in AppData or the registry. Copy the whole folder to move it to another PC.</div>
 </section>
 
@@ -357,14 +359,25 @@
     <tr><td>Can't find the window after closing it</td><td>It's in the tray. Click the ClunkyClicker icon by the clock (check under the <b>^</b> arrow), or just open ClunkyClicker.exe again.</td></tr>
     <tr><td>build.bat says it can't overwrite the .exe</td><td>ClunkyClicker is still running. build.bat normally closes it for you (<code>ClunkyClicker.exe --exit</code>); if that fails, right-click the tray icon → Exit and build again.</td></tr>
     <tr><td>My mouse shows as a receiver or "Wireless Mouse"</td><td>Logitech receivers are asked which mouse is paired a couple of seconds after ClunkyClicker starts (the mouse may need to be awake). Some mice only report a generic name, and other brands may not answer at all. Double-click the row on the Click stats tab and give it a name.</td></tr>
+    <tr><td>The game crashes or freezes after running a while</td><td>Very fast clicking (1 ms, Double = about 1,500–2,000 clicks a second) can be more than some games keep up with, and their memory keeps growing until they crash. Try Single instead of Double, or 4–10 ms, and turn off the game's own particles or effects if it has them. To find out for sure, turn on the <a href="#diag">Diagnostics log</a>.</td></tr>
     <tr><td>Windows Defender flags the .exe</td><td>That's a false positive common with home-built Python programs. Allow it, or run <code>clunkyclicker.pyw</code> directly with Python.</td></tr>
   </table>
+  <h3 id="diag">Diagnostics</h3>
+  <p>If something goes wrong (a game crashes while you autoclick, ClunkyClicker stops responding, clicks seem slow), tick <b>Diagnostics log</b> on the Hotkeys &amp; settings tab and use ClunkyClicker as normal until it happens again. It writes a small text log to <code>diagnostics\clunkyclicker-diag.log</code> in the ClunkyClicker folder (5 MB at most, with one older copy kept). It records:</p>
+  <ul>
+    <li>Every minute: the click rate actually achieved, how late clicks are running, and any clicks Windows refused. Also ClunkyClicker's own memory and CPU, the memory of the program being clicked, and the PC's free memory.</li>
+    <li>Each autoclicker or macro start and stop, with its settings and the program being clicked (its .exe name only).</li>
+    <li>If the clicked program closes or crashes: the time, the last numbers before it, and Windows' own crash report.</li>
+    <li>If ClunkyClicker's window stops responding: for how long, and where in the code it was stuck.</li>
+    <li>Any error ClunkyClicker runs into.</li>
+  </ul>
+  <p>Then click <b>Save diagnostics…</b> to bundle the log, basic system info (Windows version, CPU count, RAM, monitor sizes), your settings and click totals into one <code>.zip</code> in the <code>diagnostics</code> folder, ready to send to whoever is helping you. Folder paths and user names are removed, and window titles are never recorded. Turn the log off again when you're done.</p>
   <h3>Rebuilding from source</h3>
   <p>The source code is <code>clunkyclicker.pyw</code> (Python 3, no extra packages). Double-click <code>build.bat</code> to rebuild <code>ClunkyClicker.exe</code> right in this folder. It first asks a running ClunkyClicker to save and exit, installs PyInstaller if needed, and cleans up its temporary build files afterwards. Start the new exe when it's done.</p>
   <p><b>Command-line options:</b> <code>--tray</code> starts hidden in the tray (used by Start with Windows); <code>--exit</code> tells a running copy to save its stats and quit.</p>
 </section>
 
 </main>
-<footer>ClunkyClicker 1.5.2</footer>
+<footer>ClunkyClicker 1.5.3</footer>
 </body>
 </html>
