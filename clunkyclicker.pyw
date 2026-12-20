@@ -27,7 +27,7 @@ from tkinter import ttk, filedialog, messagebox
 import tkinter.font as tkfont
 
 APP = "ClunkyClicker"
-VERSION = "1.5.5"
+VERSION = "1.5.6"
 
 if sys.platform != "win32":
     sys.exit("ClunkyClicker runs on Windows only.")
@@ -2081,9 +2081,9 @@ def envelope_slope_per_min(points):
 
 def rate_verdict(mem_slope, lat_med, catchup):
     """catchup: seconds the app stays busy after the clicks stop (its backlog of unprocessed clicks)."""
-    if catchup > 1.0 or mem_slope > 60 or lat_med > 250:
+    if catchup > 1.5 or mem_slope > 60 or lat_med > 250:
         return "falling behind"
-    if catchup <= 0.4 and mem_slope <= 25 and lat_med < 50:
+    if catchup <= 0.6 and mem_slope <= 25 and lat_med < 50:
         return "keeps up"
     return "borderline"
 
@@ -2096,7 +2096,7 @@ def catchup_seconds(rest, t_stop, idle_cpu, busy_cpu):
         if cpu <= thresh:
             if quiet_since is None:
                 quiet_since = t
-            if t - quiet_since >= 0.45:
+            if t - quiet_since >= 0.7:
                 return max(0.0, quiet_since - 0.25 - t_stop)
         else:
             quiet_since = None
@@ -2220,7 +2220,7 @@ class RateTest(threading.Thread):
             lats = sorted(l for *_, l in warm)
             r = {"setting": name, "interval": iv, "double": dbl,
                  "rate": clicks * (2 if dbl else 1) / max(dur, 0.001),
-                 "mem_slope": envelope_slope_per_min([(t, m) for t, m, _, _ in warm]) - self.baseline["slope"],
+                 "mem_slope": envelope_slope_per_min([(t, m) for t, m, _, _ in warm]),
                  "mem_end": warm[-1][1], "cpu": sum(c for _, _, c, _ in warm) / len(warm),
                  "lat_med": lats[len(lats) // 2], "lat_max": lats[-1]}
             rest = []
@@ -3860,7 +3860,7 @@ class App:
             self.rt_status.config(text=payload[1])
         elif kind == "baseline":
             b = payload[1]
-            self.rt_status.config(text=f"At rest: memory {b['slope']:+.0f} MB/min, busiest process {b['cpu']:.0f}% CPU, "
+            self.rt_status.config(text=f"At rest: busiest process {b['cpu']:.0f}% CPU, "
                                        f"window answers in {b['lat']:.1f} ms. Starting the steps…")
         elif kind == "row":
             i, r = payload[1], payload[2]
@@ -3918,13 +3918,14 @@ class App:
                 lines.append(f"{r['setting']:<14}{r['rate']:>10,.0f}{r['mem_slope']:>+12.1f}{cu:>12}{r['cpu']:>8.0f}"
                              f"{r['lat_med']:>11.1f}{r['lat_max']:>8.0f}{r['recovered']:>14.0f}  {r['verdict']}")
             lines += ["", summary, f"Ended: {reason or 'all steps finished'}", "",
-                      "Memory MB/min: growth beyond what the app does at rest (a backlog of unprocessed clicks).",
+                      "Memory MB/min: how fast the app's memory grew during the step (steady growth = a backlog of unprocessed clicks).",
                       "Catch-up s: how long the app stayed busy after the clicks stopped.",
                       "Memory trend compares the low points after clean-ups in each half of the step, so normal garbage "
                       "collection doesn't count; within +/-25 MB/min is shown as steady in the window. Longer steps give "
                       "steadier memory numbers.",
-                      "Keeps up = catch-up <= 0.4 s, memory <= 25 MB/min and window < 50 ms; falling behind = "
-                      "catch-up > 1 s, memory > 60 MB/min or window > 250 ms."]
+                      "Keeps up = catch-up <= 0.6 s, memory <= 25 MB/min and window < 50 ms; falling behind = "
+                      "catch-up > 1.5 s, memory > 60 MB/min or window > 250 ms.",
+                      "The 'at rest' numbers are for reference only; they are not subtracted from the steps."]
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write("\n".join(lines) + "\n")
             return path
