@@ -27,7 +27,7 @@ from tkinter import ttk, filedialog, messagebox
 import tkinter.font as tkfont
 
 APP = "ClunkyClicker"
-VERSION = "1.5.8"
+VERSION = "1.5.9"
 
 if sys.platform != "win32":
     sys.exit("ClunkyClicker runs on Windows only.")
@@ -65,6 +65,7 @@ KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 0x1, 0x2
 SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 76, 77, 78, 79
 SM_CXSCREEN, SM_CYSCREEN = 0, 1
 MSG_SET_MOUSE_HOOK = WM_APP + 1
+MSG_PING = WM_APP + 4          # watchdog: is the hook thread still answering?
 
 MAGIC = 0xC1A7C1A7  # dwExtraInfo tag on every event we inject, so our own hook ignores it
 
@@ -572,6 +573,47 @@ class AccessibilityGuard:
         return bool(st and st.dwFlags & 0x4)
 
 
+class MoveInjector(threading.Thread):
+    """Sends the inverted mouse movement. It must be its own thread: input sent from the thread that owns a
+    low-level mouse hook has to wait for that same hook, which can't run while the thread is busy sending,
+    so the thread blocks itself (and with it the hotkeys and any clicking thread)."""
+
+    def __init__(self):
+        super().__init__(daemon=True, name="invert-move")
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.dx = self.dy = 0
+        self.recenter = False
+
+    def add(self, dx, dy, recenter=False):
+        with self.lock:
+            self.dx += dx
+            self.dy += dy
+            self.recenter = self.recenter or recenter
+        self.wake.set()
+
+    def clear(self):
+        with self.lock:
+            self.dx = self.dy = 0
+            self.recenter = False
+
+    def run(self):
+        while True:
+            self.wake.wait()
+            self.wake.clear()
+            with self.lock:
+                dx, dy, rc = self.dx, self.dy, self.recenter
+                self.dx = self.dy = 0
+                self.recenter = False
+            try:
+                if dx or dy:
+                    mouse_rel_move(dx, dy)
+                if rc:
+                    set_cursor(user32.GetSystemMetrics(SM_CXSCREEN) // 2, user32.GetSystemMetrics(SM_CYSCREEN) // 2)
+            except Exception:
+                DIAG.error("inverted mouse movement")
+
+
 class InputHooks(threading.Thread):
     def __init__(self, on_key):
         super().__init__(daemon=True, name="hooks")
@@ -587,6 +629,9 @@ class InputHooks(threading.Thread):
         self.invert_x = False
         self.invert_y = True
         self.recenter = False
+        self.mover = MoveInjector()
+        self.mover.start()
+        self.pong = time.monotonic()
         self._kb_proc = HOOKPROC(self._kb)
         self._ms_proc = HOOKPROC(self._ms)
         self.hmod = kernel32.GetModuleHandleW(None)
@@ -618,7 +663,9 @@ class InputHooks(threading.Thread):
                     self.down.discard(vk)
         return user32.CallNextHookEx(None, code, wparam, lparam)
 
-    # mouse: swallow real movement and re-inject it with the chosen axis flipped
+    # mouse: swallow real movement; the flipped movement is sent by the MoveInjector thread. This thread (which
+    # owns the hooks) must never send input itself: that input would wait for this thread's own hook and
+    # deadlock it, freezing the hotkeys and any clicking thread whose input then waits forever too.
     def _ms(self, code, wparam, lparam):
         if code == 0 and wparam == WM_MOUSEMOVE:
             info = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
@@ -630,17 +677,16 @@ class InputHooks(threading.Thread):
                     dx = -dx
                 if self.invert_y:
                     dy = -dy
-                if dx or dy:
-                    mouse_rel_move(dx, dy)
+                rc = False
                 if self.recenter:
                     vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
                     vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
                     vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
                     vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
                     m = 80
-                    if cx < vx + m or cy < vy + m or cx > vx + vw - m or cy > vy + vh - m:
-                        set_cursor(user32.GetSystemMetrics(SM_CXSCREEN) // 2,
-                                   user32.GetSystemMetrics(SM_CYSCREEN) // 2)
+                    rc = cx < vx + m or cy < vy + m or cx > vx + vw - m or cy > vy + vh - m
+                if dx or dy or rc:
+                    self.mover.add(dx, dy, rc)
                 return 1  # block the original (un-inverted) movement
         return user32.CallNextHookEx(None, code, wparam, lparam)
 
@@ -661,6 +707,10 @@ class InputHooks(threading.Thread):
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             if msg.message == MSG_SET_MOUSE_HOOK:
                 self._set_mouse_hook(bool(msg.wParam))
+                self.mover.clear()
+                continue
+            if msg.message == MSG_PING:
+                self.pong = time.monotonic()
                 continue
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
@@ -732,6 +782,10 @@ class Worker:
         self.stop_evt.set()
         if self.thread is not None and self.thread is not threading.current_thread():
             self.thread.join(timeout=1.0)
+            if self.thread.is_alive():
+                frame = sys._current_frames().get(self.thread.ident)
+                DIAG.log("STALL", f"{self.kind} thread did not stop within 1 s; it is at:\n" +
+                         ("".join(traceback.format_stack(frame)).rstrip() if frame else "(no stack)"))
 
 
 def run_clicker(stop, st, cfg):
@@ -1922,6 +1976,7 @@ class Watchdog(threading.Thread):
         elif self.stall_since is not None:
             DIAG.log("FREEZE", f"responding again after {now - self.stall_since:.1f} s")
             self.stall_since = None
+        self._watch_threads(now)
         self._watch_target(now)
         if self.evlog_at and now >= self.evlog_at:
             self.evlog_at = None
@@ -1929,6 +1984,33 @@ class Watchdog(threading.Thread):
         if DIAG.enabled and now - self.last_sample >= self.SAMPLE_EVERY:
             self.last_sample = now
             self.sample()
+
+    def _watch_threads(self, now):
+        """Hotkey/mouse hook thread answering? Clicking thread still sending clicks?"""
+        hooks = getattr(self.app, "hooks", None)
+        if hooks is not None and hooks.tid:
+            age = now - hooks.pong
+            if age > 3:
+                if not getattr(self, "hook_stuck", False) or now - self.hook_dump > 10:
+                    self.hook_stuck, self.hook_dump = True, now
+                    frame = sys._current_frames().get(hooks.ident)
+                    DIAG.log("FREEZE", f"hotkey/mouse hook thread not answering for {age:.0f} s; it is at:\n" +
+                             ("".join(traceback.format_stack(frame)).rstrip() if frame else "(no stack)"))
+            elif getattr(self, "hook_stuck", False):
+                self.hook_stuck = False
+                DIAG.log("FREEZE", "hotkey/mouse hook thread answering again")
+            user32.PostThreadMessageW(hooks.tid, MSG_PING, 0, 0)
+        w = self.app.worker
+        calls = SEND_STATS["calls"]
+        if w.running and w.kind in ("clicker", "ratetest") and calls == getattr(self, "last_calls", -1):
+            self.no_send = getattr(self, "no_send", 0) + 1
+            if self.no_send in (3, 30):
+                frame = sys._current_frames().get(w.thread.ident) if w.thread else None
+                DIAG.log("STALL", f"{w.kind} running but no clicks sent for {self.no_send} s; it is at:\n" +
+                         ("".join(traceback.format_stack(frame)).rstrip() if frame else "(no stack)"))
+        else:
+            self.no_send = 0
+        self.last_calls = calls
 
     def _job(self):
         w = self.app.worker
@@ -3361,6 +3443,8 @@ class App:
 
     def toggle_invert(self):
         self.inverting = not self.inverting
+        DIAG.log("TOGGLE", f"mouse inversion {'on' if self.inverting else 'off'}"
+                           f"{' (autoclicker running)' if self.worker.running and self.worker.kind == 'clicker' else ''}")
         self._sync_invert_opts()
         self.hooks.set_inversion(self.inverting)
         self.feedback(self.inverting)
