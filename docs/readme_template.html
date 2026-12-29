@@ -95,7 +95,11 @@
     <tr><td><kbd>Scroll Lock</kbd></td><td>Take a screenshot</td></tr>
     <tr><td><i>none</i></td><td>Toggle Game mode. No key is set by default; assign one if you want it.</td></tr>
     <tr><td><kbd>Insert</kbd></td><td>Hold the keys or mouse buttons you're holding (see <a href="#hold">Hold keys</a>)</td></tr>
+    <tr><td><i>none</i></td><td><b>Emergency stop</b>: stops everything at once (see below). No key is set by default; assign one you can reach quickly.</td></tr>
   </table>
+  <h3 id="panic">Emergency stop</h3>
+  <p>One key that stops everything ClunkyClicker is doing with your mouse and keyboard: the autoclicker, a running macro, a Find max rate test and mouse inversion, and it lets go of any held keys. It works even if ClunkyClicker's window has frozen. Keep awake and Game mode are left as they are.</p>
+  <p>Set it on the Hotkeys &amp; settings tab (<b>Emergency stop</b>, <b>Change…</b>). Tick <b>Emergency stop key also closes ClunkyClicker</b> (General) if you'd rather it close the app completely after stopping everything; it's off by default.</p>
   <p><b>To change a hotkey:</b> go to the <a href="#settings">Hotkeys &amp; settings</a> tab and click <b>Change…</b> next to it. A small window opens. Either press the new key, or pick it from the list and click <b>Use this key</b>. <b>No hotkey</b> removes it (shown as NONE), and <kbd>Esc</kbd> or <b>Cancel</b> keeps the old one. If another ClunkyClicker hotkey already uses that key, the two swap automatically.</p>
   <figure><img src="{{hotkey_picker}}" alt="Set hotkey window"><figcaption>Setting a hotkey: press a key, or pick one from the list.</figcaption></figure>
   <div class="tip"><b>No physical keyboard?</b> Hotkeys work with the Windows On-Screen Keyboard and the touch keyboard too, both for setting them and for using them. With only a mouse or touchscreen, you can also pick the key from the list, or skip hotkeys and click the status boxes at the top.</div>
@@ -320,6 +324,8 @@
     <li><b>Double-click a device to rename it</b>, e.g. "G502 – desk" or "MX Master – work". Leave the box blank to go back to the device's own name.</li>
     <li>Clicks counted before v1.2 (when devices weren't tracked yet) show as <b>Unattributed</b>.</li>
   </ul>
+  <h3>Clicks by app</h3>
+  <p>Tick <b>Count clicks per app</b> on the Hotkeys &amp; settings tab and the Click stats tab also lists which programs your clicks went to: the program whose window was under the mouse, with its physical and virtual clicks and share. Clicks on the desktop, taskbar, Start menu, notifications and other parts of Windows are grouped as <b>Windows</b>. It's off by default and is stored only in <code>stats.json</code> next to the app (it's not included in a <b>Save diagnostics</b> zip). Clicks from before you turned it on aren't listed.</p>
   <p><b>How physical vs virtual works:</b> Windows tags every click with the device it came from. Real mice report a hardware ID; clicks sent by software don't have one. ClunkyClicker also marks its own clicks, so it can tell them apart from other programs'.</p>
   <ul>
     <li>Counting uses Windows' Raw Input. It only listens, so it never slows your mouse or adds lag.</li>
@@ -368,6 +374,8 @@
     <li><b>Hold keys</b>: <i>Let go of held keys when I switch to another window</i> and <i>Keys to hold when nothing is held</i>. See <a href="#hold">Hold keys</a>.</li>
     <li><b>Appearance</b>: Match Windows, Light or Dark. See <a href="#theme">Light / dark</a>.</li>
     <li><b>Precise timing at every speed</b> (off by default): at 10 ms and slower, ClunkyClicker sleeps between clicks, so each click may land up to about 1 ms late while the overall rate stays exact and CPU use is near zero. Tick this for sub-millisecond accuracy at every speed, at the cost of more CPU while clicking. Below 10 ms it's always precise.</li>
+    <li><b>Count clicks per app</b> (off by default): also note which program each click went to. See <a href="#stats">Click stats</a>.</li>
+    <li><b>Emergency stop key also closes ClunkyClicker</b> (off by default): see <a href="#panic">Emergency stop</a>.</li>
     <li><b>Stop clicking if the app being clicked closes or crashes</b> (on by default): when you start the autoclicker or a macro, ClunkyClicker notes which program's window is under the click spot. If that program exits, clicking stops, so clicks don't land on whatever is underneath (your desktop, another app).</li>
     <li><b>Diagnostics log</b> (off by default) and <b>Save diagnostics…</b>: see <a href="#diag">Diagnostics</a>.</li>
     <li><b>Start with Windows</b> and <b>X button hides to the tray</b>: see <a href="#tray">Tray &amp; startup</a>.</li>
@@ -405,6 +413,8 @@
     <tr><td>build.bat says it can't overwrite the .exe</td><td>ClunkyClicker is still running. build.bat normally closes it for you (<code>ClunkyClicker.exe --exit</code>); if that fails, right-click the tray icon → Exit and build again.</td></tr>
     <tr><td>My mouse shows as a receiver or "Wireless Mouse"</td><td>Logitech receivers are asked which mouse is paired a couple of seconds after ClunkyClicker starts (the mouse may need to be awake). Some mice only report a generic name, and other brands may not answer at all. Double-click the row on the Click stats tab and give it a name.</td></tr>
     <tr><td>The game crashes or freezes after running a while</td><td>Very fast clicking (1 ms, Double = about 1,500–2,000 clicks a second) can be more than some games keep up with, and their memory keeps growing until they crash. Run <a href="#maxrate">Find max rate</a> on the game to see the fastest speed it keeps up with, or try Single instead of Double, or 4–10 ms, and turn off the game's own particles or effects if it has them. The <a href="#diag">Diagnostics log</a> records what happened.</td></tr>
+    <tr><td>Something is still clicking or moving and you want it all to stop</td><td>Press your <a href="#panic">Emergency stop</a> key (set one first on the Hotkeys &amp; settings tab), or slam the mouse into the top-left corner.</td></tr>
+    <tr><td>The window doesn't fit on a smaller monitor</td><td>It shrinks to the screen and the tabs scroll: use the scroll bar or mouse wheel to see the rest.</td></tr>
     <tr><td>A key or mouse button seems stuck down</td><td>Press it once, or press the Hold hotkey (<kbd>Insert</kbd>) on its own, or click the <b>Held</b> status box. Closing ClunkyClicker lets go of everything too.</td></tr>
     <tr><td>Windows Defender flags the .exe</td><td>That's a false positive common with home-built Python programs. Allow it, or run <code>clunkyclicker.pyw</code> directly with Python.</td></tr>
   </table>
@@ -418,12 +428,16 @@
     <li>Any error ClunkyClicker runs into.</li>
   </ul>
   <p>Then click <b>Save diagnostics…</b> to bundle the log, basic system info (Windows version, CPU count, RAM, monitor sizes), your settings and click totals into one <code>.zip</code> in the <code>diagnostics</code> folder, ready to send to whoever is helping you. Folder paths and user names are removed, and window titles are never recorded. Turn the log off again when you're done.</p>
+  <h3>Small screens</h3>
+  <p>If a monitor is too short for the whole window (a laptop, a lower resolution), ClunkyClicker shrinks the window to fit the screen it's on, and each tab gets a scroll bar when needed. Scroll with the mouse wheel. Move it back to a bigger screen and it returns to full size.</p>
+  <h3 id="tests">Automated tests</h3>
+  <p>The <code>tests</code> folder has a repeatable test suite that checks every feature, and the features together, after a change: <code>python tests\run_all.py</code>. It takes about 8–10 minutes; don't touch the mouse or keyboard while it runs. It closes a running ClunkyClicker first and starts it again afterwards, uses temporary settings and stats, and only clicks its own test windows. It also measures CPU, memory, handles, input delay and disk use, checks nothing grows without limit, and compares the numbers with the previous run. Reports are saved in <code>tests\reports</code>.</p>
   <h3>Rebuilding from source</h3>
   <p>The source code is <code>clunkyclicker.pyw</code> (Python 3, no extra packages). Double-click <code>build.bat</code> to rebuild <code>ClunkyClicker.exe</code> right in this folder. It first asks a running ClunkyClicker to save and exit, installs PyInstaller if needed, and cleans up its temporary build files afterwards. Start the new exe when it's done.</p>
   <p><b>Command-line options:</b> <code>--tray</code> starts hidden in the tray (used by Start with Windows); <code>--exit</code> tells a running copy to save its stats and quit.</p>
 </section>
 
 </main>
-<footer>ClunkyClicker 1.6.0</footer>
+<footer>ClunkyClicker 1.6.1</footer>
 </body>
 </html>

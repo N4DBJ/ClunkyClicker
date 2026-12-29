@@ -27,7 +27,7 @@ from tkinter import ttk, filedialog, messagebox
 import tkinter.font as tkfont
 
 APP = "ClunkyClicker"
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 
 if sys.platform != "win32":
     sys.exit("ClunkyClicker runs on Windows only.")
@@ -237,6 +237,62 @@ def place_near_cursor(win, frame_extra=40):
         y = max(r.top, min(y - 30, r.bottom - h))
     win.geometry(f"+{x}+{y}")
     win.deiconify()
+
+
+user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+user32.MonitorFromWindow.restype = wt.HMONITOR
+user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(RECT)]
+
+
+def window_work_area(hwnd):
+    """Work area (screen minus taskbar) of the monitor a window is mostly on: RECT."""
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(MONITORINFO)
+    hmon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+    user32.GetMonitorInfoW(hmon, ctypes.byref(mi))
+    return mi.rcWork
+
+
+class ScrollTab(ttk.Frame):
+    """A notebook page that scrolls when the window is too short to show everything (a smaller monitor or
+    a low resolution). The scroll bar only appears when it's needed. Build the page's widgets into .body."""
+
+    def __init__(self, parent, padding=10):
+        super().__init__(parent)
+        self.canvas = tk.Canvas(self, highlightthickness=0, bd=0)
+        self.vbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.vbar.set)
+        self.body = ttk.Frame(self.canvas, padding=padding)
+        self.body.scroll_tab = self
+        self._win = self.canvas.create_window(0, 0, window=self.body, anchor="nw")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.bar_shown = False
+        self.body.bind("<Configure>", self._update)
+        self.canvas.bind("<Configure>", self._update)
+
+    def _update(self, _e=None):
+        bw, bh = self.body.winfo_reqwidth(), self.body.winfo_reqheight()
+        # ask for the full size of the page, so a big enough screen shows it all without scrolling
+        if int(self.canvas.cget("width")) != bw or int(self.canvas.cget("height")) != bh:
+            self.canvas.configure(width=bw, height=bh)
+        cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+        self.canvas.itemconfigure(self._win, width=max(cw, 1))
+        self.canvas.configure(scrollregion=(0, 0, max(cw, bw), bh))
+        need = ch > 1 and bh > ch + 2
+        if need and not self.bar_shown:
+            self.vbar.pack(side="right", fill="y", before=self.canvas)
+            self.bar_shown = True
+        elif not need and self.bar_shown:
+            self.vbar.pack_forget()
+            self.bar_shown = False
+            self.canvas.yview_moveto(0)
+
+    def set_bg(self, color):
+        self.canvas.configure(bg=color)
+
+    def wheel(self, delta):
+        if self.bar_shown:
+            self.canvas.yview_scroll(int(-delta / 120) or (-1 if delta > 0 else 1), "units")
 
 
 def list_monitors():
@@ -679,7 +735,9 @@ class InputHooks(threading.Thread):
         self.hold_fixed = []       # keys / buttons to hold when the hotkey is pressed with nothing held
         self.locked = {}           # vk -> "down" (still physically held) | "kept" (release swallowed) |
                                    #       "virtual" (pressed by us) | "repress" (pressed again: next release ends it)
-        self.capturing = False     # the app is waiting for a new hotkey: don't act on Hold
+        self.capturing = False     # the app is waiting for a new hotkey: don't act on Hold / emergency stop
+        self.panic_vk = None       # emergency stop hotkey
+        self.on_panic = None       # callback run right here on the hook thread (must be quick, no input sending)
         self.on_event = None       # callback(kind, data) to the app (runs on this thread: must be quick)
         self.mover = MoveInjector()
         self.mover.start()
@@ -705,6 +763,8 @@ class InputHooks(threading.Thread):
                     return 1
             if not ours:
                 is_down = wparam in (WM_KEYDOWN, WM_SYSKEYDOWN)
+                if is_down and vk == self.panic_vk and vk not in self.down and not self.capturing:
+                    self._panic()
                 if is_down and vk == self.hold_vk and vk not in self.down and not self.capturing:
                     self._hold_hotkey()
                 st = self.locked.get(vk)
@@ -811,6 +871,18 @@ class InputHooks(threading.Thread):
                 self.on_event("hold", (what, [vk_name(v) for v in vks], [vk_name(v) for v in self.locked]))
             except Exception:
                 DIAG.error("hold event")
+
+    def _panic(self):
+        """Emergency stop, done here on the hook thread so it works even if the window has frozen."""
+        self.inv_on = False
+        user32.PostThreadMessageW(self.tid, MSG_UPDATE_MOUSE, 0, 0)  # (un)hook outside the hook procedure
+        self.mover.clear()
+        self._release_hold("emergency stop")
+        if self.on_panic:
+            try:
+                self.on_panic()
+            except Exception:
+                DIAG.error("emergency stop")
 
     def _update_mouse_hook(self):
         self._set_mouse_hook(self.inv_on or any(v in MOUSE_VKS for v in self.locked))
@@ -1159,9 +1231,10 @@ DEFAULTS = {
     "tips_on": True, "tips_delay": 1000, "precise_timing": False,
     "diag_on": False, "stop_on_target_exit": True,
     "hk_hold": "INSERT", "hold_release_focus": True, "hold_fixed": "",
+    "hk_panic": "NONE", "panic_exit": False, "count_apps": False,
 }
 
-HOTKEY_KEYS = ["hk_clicker", "hk_invert", "hk_macro", "hk_capture", "hk_shot", "hk_game", "hk_hold"]
+HOTKEY_KEYS = ["hk_clicker", "hk_invert", "hk_macro", "hk_capture", "hk_shot", "hk_game", "hk_hold", "hk_panic"]
 AWAKE_METHODS = ["Mouse wiggle (1 px and back)", "F15 key (types nothing)"]
 
 
@@ -1587,9 +1660,10 @@ class ClickStats:
     @staticmethod
     def _fresh():
         return {"since": time.strftime("%Y-%m-%d"), "physical": 0, "clunky": 0, "other": 0,
-                "buttons": {"left": 0, "right": 0, "middle": 0, "x1": 0, "x2": 0}, "days": {}, "devices": {}}
+                "buttons": {"left": 0, "right": 0, "middle": 0, "x1": 0, "x2": 0}, "days": {}, "devices": {},
+                "apps": {}}
 
-    def add(self, kind, button, n=1, device=None):
+    def add(self, kind, button, n=1, device=None, app=None):
         today = time.strftime("%Y-%m-%d")
         idx = {"physical": 0, "clunky": 1, "other": 2}[kind]
         with self.lock:
@@ -1611,6 +1685,11 @@ class ClickStats:
                     dev["clicks"] += n
                     dev["last"] = today
                     dev["buttons"][button] = dev["buttons"].get(button, 0) + n
+            if app:  # per-app counts (only when "Count clicks per app" is on): [physical, by ClunkyClicker, other]
+                row = d["apps"].get(app)
+                if row is None:
+                    row = d["apps"][app] = [0, 0, 0]
+                row[idx] += n
             self.session[kind] += n
             self.dirty = True
 
@@ -1624,7 +1703,8 @@ class ClickStats:
                     "today": sum(today), "today_physical": today[0], "since": d["since"],
                     "buttons": dict(d["buttons"]), "best_day": best[0], "best_total": sum(best[1]),
                     "session": sum(self.session.values()),
-                    "devices": {k: dict(v, buttons=dict(v.get("buttons", {}))) for k, v in d["devices"].items()}}
+                    "devices": {k: dict(v, buttons=dict(v.get("buttons", {}))) for k, v in d["devices"].items()},
+                    "apps": {k: list(v) for k, v in d.get("apps", {}).items()}}
 
     def adopt_device(self, old_key, new_key, name):
         """Name a device row and, if it moved key (receiver -> mouse), merge its clicks into the new row."""
@@ -1677,6 +1757,14 @@ class ClickStats:
         self.save(force=True)
 
 
+# programs that are part of Windows itself: their clicks are counted under "Windows"
+WINDOWS_PARTS = {"explorer.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe",
+                 "searchapp.exe", "searchui.exe", "textinputhost.exe", "lockapp.exe", "dwm.exe", "csrss.exe",
+                 "winlogon.exe", "systemsettings.exe", "applicationframehost.exe", "shellhost.exe", "sihost.exe",
+                 "ctfmon.exe", "consent.exe", "rundll32.exe", "notificationui.exe", "widgets.exe",
+                 "screenclippinghost.exe", "snippingtool.exe", "quickassist.exe", "logonui.exe"}
+
+
 class TrayCounter(threading.Thread):
     """Hidden window on its own thread: counts every mouse click system-wide via Raw Input
     (async, so it never adds input lag) and owns the system-tray icon and its menu."""
@@ -1704,6 +1792,8 @@ class TrayCounter(threading.Thread):
         self.hicon = None
         self.dev_cache = {}
         self.raw_count = 0
+        self.count_apps = False
+        self._app_cache = {}
 
     # ---- tray icon ----
     def _nid(self, flags):
@@ -1787,7 +1877,35 @@ class TrayCounter(threading.Thread):
                         self.dev_cache[hdev] = device
                         if device[0].startswith("VID_046D&PID_") and device[0][-4:] in LOGI_RECEIVERS:
                             self.post("probe", None)  # new Logitech receiver: ask what's paired
-                self.stats.add(kind, name, device=device)
+                self.stats.add(kind, name, device=device, app=self._app_under_cursor() if self.count_apps else None)
+
+    def _app_under_cursor(self):
+        """Name of the program whose window is under the mouse ("Windows" for the desktop, taskbar, Start menu
+        and other parts of Windows). Cached per window, so even 1000+ clicks a second cost next to nothing."""
+        pt = POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        hwnd = user32.GetAncestor(user32.WindowFromPoint(pt), 2) or 0
+        now = time.monotonic()
+        hit = self._app_cache.get(hwnd)
+        if hit and now - hit[1] < 30:
+            return hit[0]
+        pid = window_pid(hwnd) if hwnd else 0
+        if not pid:
+            label = "Windows"
+        elif pid == os.getpid():
+            label = APP
+        else:
+            exe = pid_exe(pid)
+            if not exe:
+                label = "Unknown (protected program)"
+            elif exe.lower() in WINDOWS_PARTS:
+                label = "Windows"
+            else:
+                label = exe[:-4] if exe.lower().endswith(".exe") else exe
+        if len(self._app_cache) > 500:
+            self._app_cache.clear()
+        self._app_cache[hwnd] = (label, now)
+        return label
 
     # ---- window procedure ----
     def _proc(self, hwnd, msg, wparam, lparam):
@@ -2830,6 +2948,11 @@ TIPS_BY_TEXT = {
                                      "overall rate stays exact and CPU use is near zero. On: sub-millisecond accuracy at "
                                      "every speed, at the cost of more CPU while clicking.",
     "User guide (F1)": "Open the full ClunkyClicker guide (with screenshots) in your browser. F1 opens it from anywhere in this window, and it's in the tray menu too.",
+    "Count clicks per app": "Also note which program each click went to (the window under the mouse), shown on the "
+                            "Click stats tab. Desktop, taskbar, Start menu and other parts of Windows count as "
+                            "\"Windows\". Off by default; stored only in stats.json next to the app.",
+    "Emergency stop key also closes": "When the Emergency stop hotkey is pressed, also close ClunkyClicker completely "
+                                      "(after letting go of everything). Off: it just stops everything.",
     "Stop clicking if the app being clicked": "Safety: when the window you're autoclicking into closes or crashes, stop "
                                               "clicking, so the clicks don't land on whatever is underneath.",
 
@@ -3036,20 +3159,19 @@ class App:
         nb = ttk.Notebook(self.root)
         self.nb = nb
         nb.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        self.tab_click = ttk.Frame(nb, padding=10)
-        self.tab_macro = ttk.Frame(nb, padding=10)
-        self.tab_invert = ttk.Frame(nb, padding=10)
-        self.tab_shot = ttk.Frame(nb, padding=10)
-        self.tab_game = ttk.Frame(nb, padding=10)
-        self.tab_stats = ttk.Frame(nb, padding=10)
-        self.tab_settings = ttk.Frame(nb, padding=10)
-        nb.add(self.tab_click, text="  Autoclicker  ")
-        nb.add(self.tab_macro, text="  Macro  ")
-        nb.add(self.tab_invert, text="  Invert mouse  ")
-        nb.add(self.tab_shot, text="  Screenshot  ")
-        nb.add(self.tab_game, text="  Game mode  ")
-        nb.add(self.tab_stats, text="  Click stats  ")
-        nb.add(self.tab_settings, text="  Hotkeys & settings  ")
+        # every page scrolls when the window is too short for it (smaller monitor, low resolution)
+        self.scroll_tabs = []
+        for attr, title in (("tab_click", "Autoclicker"), ("tab_macro", "Macro"), ("tab_invert", "Invert mouse"),
+                            ("tab_shot", "Screenshot"), ("tab_game", "Game mode"), ("tab_stats", "Click stats"),
+                            ("tab_settings", "Hotkeys & settings")):
+            page = ScrollTab(nb, padding=10)
+            nb.add(page, text=f"  {title}  ")
+            self.scroll_tabs.append(page)
+            setattr(self, attr, page.body)
+        self.root.bind_all("<MouseWheel>", self._on_wheel, add="+")
+        self._fit_after = None
+        self._fit_clamped = False
+        self.root.bind("<Configure>", lambda e: e.widget is self.root and self._schedule_fit(), add="+")
         self._build_settings()  # first: creates shared vars (failsafe, beep, keep-awake)
         self._build_clicker()
         self._build_macro()
@@ -3073,6 +3195,7 @@ class App:
         self._sync_invert_opts()
         self._apply_hotkeys()  # again, now that the hooks exist (Hold hotkey and fixed keys)
         self.tray = TrayCounter(self.stats, lambda kind, payload: self.events.put((kind, payload)))
+        self.tray.count_apps = bool(self.s.get("count_apps"))
         self.tray.start()
         self.tray.ready.wait(3)
         # diagnostics: heartbeat for the freeze watchdog, error capture, optional log
@@ -3086,6 +3209,7 @@ class App:
         self.held_names = []
         self._hold_fg = None
         self.hooks.on_event = lambda kind, data: self.events.put((kind, data))
+        self.hooks.on_panic = self._panic_now
         self.ratetest = None
         self.rt_win = None
         self.watchdog = Watchdog(self)
@@ -3602,7 +3726,8 @@ class App:
         rows = [("hk_clicker", "Start / stop autoclicker"), ("hk_invert", "Toggle mouse inversion"),
                 ("hk_macro", "Start / stop macro"), ("hk_capture", "Add click step at cursor (macro)"),
                 ("hk_shot", "Take screenshot"), ("hk_game", "Toggle Game mode"),
-                ("hk_hold", "Hold the keys / mouse buttons you're holding")]
+                ("hk_hold", "Hold the keys / mouse buttons you're holding"),
+                ("hk_panic", "Emergency stop (stops everything)")]
         for r, (key, label) in enumerate(rows):
             ttk.Label(g, text=label).grid(row=r, column=0, sticky="w", pady=2)
             ttk.Label(g, textvariable=self.v_hk[key], width=12, relief="sunken", anchor="center").grid(row=r, column=1, padx=8)
@@ -3669,6 +3794,12 @@ class App:
         self.v_stop_target = tk.BooleanVar(value=self.s.get("stop_on_target_exit", True))
         ttk.Checkbutton(g2, text="Stop clicking if the app being clicked closes or crashes",
                         variable=self.v_stop_target).pack(anchor="w", pady=(4, 0))
+        self.v_count_apps = tk.BooleanVar(value=self.s.get("count_apps", False))
+        ttk.Checkbutton(g2, text="Count clicks per app (shown on the Click stats tab)",
+                        variable=self.v_count_apps, command=self._apply_count_apps).pack(anchor="w", pady=(4, 0))
+        self.v_panic_exit = tk.BooleanVar(value=self.s.get("panic_exit", False))
+        ttk.Checkbutton(g2, text="Emergency stop key also closes ClunkyClicker",
+                        variable=self.v_panic_exit, command=self._snapshot).pack(anchor="w", pady=(4, 0))
         rowd = ttk.Frame(g2)
         rowd.pack(anchor="w", pady=(4, 0))
         self.v_diag = tk.BooleanVar(value=self.s.get("diag_on", False))
@@ -4038,6 +4169,96 @@ class App:
         if self.game_active:
             self.set_game(True, quiet=True)
 
+    def _apply_count_apps(self):
+        self.tray.count_apps = bool(self.v_count_apps.get())
+        self._snapshot()
+        DIAG.log("INFO", f"count clicks per app {'on' if self.tray.count_apps else 'off'}")
+
+    # ---------------- emergency stop ----------------
+    def _panic_now(self):
+        """Runs on the hook thread the moment the key is pressed: only thread-safe signals here."""
+        self.worker.stop_evt.set()
+        if self.ratetest is not None:
+            self.ratetest.abort("emergency stop")
+        self.events.put(("panic", None))
+        if self.s.get("panic_exit") and getattr(self, "panic_force_exit", True):
+            def force():  # if the window doesn't close by itself (frozen), end the process anyway
+                time.sleep(4)
+                DIAG.log("PANIC", "window didn't close in 4 s; ending the process")
+                os._exit(0)
+            threading.Thread(target=force, daemon=True, name="panic-exit").start()
+
+    def emergency_stop(self, source="?"):
+        """Stop everything that acts on the mouse / keyboard: autoclicker, macro, rate test, inversion, held keys."""
+        was = [n for n, on in (("autoclicker", self.worker.running and self.worker.kind == "clicker"),
+                               ("macro", self.worker.running and self.worker.kind == "macro"),
+                               ("rate test", self.ratetest is not None), ("inversion", self.inverting),
+                               ("held keys", bool(self.held_names))) if on]
+        self.worker.stop()
+        if self.ratetest is not None:
+            self.ratetest.abort("emergency stop")
+        if self.inverting:
+            self.inverting = False
+            self._sync_invert_opts()
+            self.hooks.set_inversion(False)
+        self.hooks.release_hold()
+        DIAG.log("PANIC", f"emergency stop from {source}: stopped {', '.join(was) or 'nothing was running'}")
+        self.feedback(False)
+        if self.v_panic_exit.get():
+            self.quit_app()
+            return "closed"
+        self.info("Emergency stop: " + (f"stopped {', '.join(was)}" if was else "nothing was running"))
+
+    # ---------------- fitting on smaller screens ----------------
+    WHEEL_OWN = {"TSpinbox", "Spinbox", "TCombobox", "Treeview", "Text", "Listbox", "Scale", "TScale"}
+
+    def _on_wheel(self, e):
+        """Mouse wheel over a page scrolls it (unless the widget under the mouse uses the wheel itself)."""
+        try:
+            w = self.root.winfo_containing(e.x_root, e.y_root)
+        except (KeyError, tk.TclError):
+            return
+        if w is None or w.winfo_class() in self.WHEEL_OWN:
+            return
+        while w is not None:
+            tab = getattr(w, "scroll_tab", None) or (w if isinstance(w, ScrollTab) else None)
+            if tab is not None:
+                tab.wheel(e.delta)
+                return
+            w = w.master
+
+    def _schedule_fit(self):
+        if self._fit_after:
+            self.root.after_cancel(self._fit_after)
+        self._fit_after = self.root.after(400, self._fit_to_monitor)  # once the window stops moving
+
+    def _fit_to_monitor(self):
+        """Keep the window no taller than the screen it's on; the pages scroll for the rest. Moving back to a
+        bigger screen restores the full size."""
+        self._fit_after = None
+        try:
+            if self.root.state() != "normal":
+                return
+            hwnd = int(self.root.wm_frame(), 16)
+            r = RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(r))
+            work = window_work_area(hwnd)
+            frame = (r.bottom - r.top) - self.root.winfo_height()  # title bar + borders
+            natural = self.root.winfo_reqheight() + frame
+            avail = work.bottom - work.top
+            if natural > avail or (r.bottom - r.top) > avail:  # too tall for this screen
+                h = avail - frame
+                if abs(self.root.winfo_height() - h) > 2 or r.top != work.top:
+                    self.root.geometry(f"{self.root.winfo_width()}x{h}+{r.left}+{work.top}")
+                    self._fit_clamped = True
+            elif self._fit_clamped:
+                self._fit_clamped = False
+                self.root.geometry("")  # back to the natural size
+                if r.top + natural > work.bottom:
+                    self.root.geometry(f"+{r.left}+{max(work.top, work.bottom - natural)}")
+        except (tk.TclError, ValueError, OSError):
+            pass
+
     # ---------------- hold keys ----------------
     def _apply_hold_fixed(self):
         vks = []
@@ -4350,6 +4571,9 @@ class App:
         self.lbl_total.configure(bg=P["bar"], fg=P["bar_fg"])
         self.lbl_split.configure(bg=P["bar"], fg=P["bar_muted"])
         self.lbl_shotkey.configure(bg=P["bar"], fg=P["bar_muted"])
+        page_bg = ttk.Style(self.root).lookup("TFrame", "background") or P["bg"]
+        for page in getattr(self, "scroll_tabs", []):
+            page.set_bg(page_bg)
         self.root.option_add("*Toplevel.background", P["bg"])
         for opt, key in (("background", "field"), ("foreground", "fg"), ("selectBackground", "select"),
                          ("selectForeground", "select_fg")):
@@ -4393,7 +4617,7 @@ class App:
         self.lbl_split = tk.Label(bar, text="", bg="#20252c", fg="#c4cbd4", font=("Segoe UI", 10), cursor="hand2")
         self.lbl_split.pack(side="left", pady=5)
         for w in (bar, self.lbl_total, self.lbl_split):
-            w.bind("<Button-1>", lambda e: self.nb.select(self.tab_stats))
+            w.bind("<Button-1>", lambda e: self.nb.select(self.tab_stats.scroll_tab))
         self.lbl_shotkey = tk.Label(bar, text="", bg="#20252c", fg="#c4cbd4", font=("Segoe UI", 10), cursor="hand2")
         self.lbl_shotkey.pack(side="right", padx=(10, 12), pady=5)
         self.lbl_shotkey.bind("<Button-1>", lambda e: self.take_screenshot())
@@ -4440,6 +4664,20 @@ class App:
         self.dev_tree.pack(fill="x")
         self.dev_tree.bind("<Double-1>", lambda e: self._rename_device())
         self._dev_rows = None
+
+        g4 = ttk.LabelFrame(f, text="Clicks by app", padding=8)
+        g4.pack(fill="x", pady=(8, 0))
+        self.app_tree = ttk.Treeview(g4, columns=("app", "clicks", "physical", "virtual", "share"), show="headings",
+                                     height=5, selectmode="none")
+        for col, txt, w, anchor in (("app", "App", 230, "w"), ("clicks", "Clicks", 90, "e"),
+                                    ("physical", "Physical", 90, "e"), ("virtual", "Virtual", 90, "e"),
+                                    ("share", "Share", 60, "e")):
+            self.app_tree.heading(col, text=txt)
+            self.app_tree.column(col, width=w, anchor=anchor, stretch=(col == "app"))
+        self.app_tree.pack(fill="x")
+        self.app_note = ttk.Label(g4, style="Muted.TLabel", wraplength=560, justify="left")
+        self.app_note.pack(anchor="w", pady=(4, 0))
+        self._app_rows = None
 
         bot = ttk.Frame(f)
         bot.pack(fill="x", pady=(8, 0))
@@ -4488,6 +4726,18 @@ class App:
                                      values=(name, f"{clicks:,}", f"{100 * clicks / total:.0f}%", last))
             if sel and self.dev_tree.exists(sel[0]):
                 self.dev_tree.selection_set(sel[0])
+        apps = sorted(sn["apps"].items(), key=lambda kv: -sum(kv[1]))
+        if apps != self._app_rows:
+            self._app_rows = apps
+            self.app_tree.delete(*self.app_tree.get_children())
+            total = max(1, sum(sum(v) for _, v in apps))
+            for name, (ph, cl, ot) in apps:
+                n = ph + cl + ot
+                self.app_tree.insert("", "end", values=(name, f"{n:,}", f"{ph:,}", f"{cl + ot:,}", f"{100 * n / total:.0f}%"))
+        note = ("Counting clicks per app. Desktop, taskbar, Start menu and other parts of Windows are listed as "
+                "\"Windows\"." if self.v_count_apps.get() else
+                "Off. Tick \"Count clicks per app\" on the Hotkeys & settings tab to see which programs your clicks go to.")
+        self._set(self.app_note, text=note)
         if self._tick % 30 == 1:
             self.tray.set_tip(f"{APP}\n{sn['total']:,} lifetime clicks\nToday: {sn['today']:,}")
 
@@ -4537,7 +4787,8 @@ class App:
     HOTKEY_LABELS = {"hk_clicker": "Start / stop autoclicker", "hk_invert": "Toggle mouse inversion",
                      "hk_macro": "Start / stop macro", "hk_capture": "Add click step at cursor (macro)",
                      "hk_shot": "Take screenshot", "hk_game": "Toggle Game mode",
-                     "hk_hold": "Hold the keys / mouse buttons you're holding"}
+                     "hk_hold": "Hold the keys / mouse buttons you're holding",
+                     "hk_panic": "Emergency stop (stops everything)"}
 
     @staticmethod
     def _picker_keys():
@@ -4628,7 +4879,11 @@ class App:
                 self.hooks.hold_vk = None if self.v_hk["hk_hold"].get() == "NONE" else parse_key(self.v_hk["hk_hold"].get())
             except Exception:
                 self.hooks.hold_vk = None
-            self.hooks.no_lock = {v for v in self.hotkeys}
+            try:
+                self.hooks.panic_vk = None if self.v_hk["hk_panic"].get() == "NONE" else parse_key(self.v_hk["hk_panic"].get())
+            except Exception:
+                self.hooks.panic_vk = None
+            self.hooks.no_lock = {v for v in self.hotkeys} | ({self.hooks.panic_vk} if self.hooks.panic_vk else set())
             self._apply_hold_fixed()
         hk = pretty_key(self.v_hk["hk_hold"].get())
         if getattr(self, "lbl_hold_help", None) is not None:
@@ -4646,6 +4901,10 @@ class App:
                 kind, vk = self.events.get_nowait()
                 if kind == "info":
                     self.info(vk)
+                    continue
+                if kind == "panic":
+                    if self.emergency_stop(f"hotkey {self.v_hk['hk_panic'].get()}") == "closed":
+                        return
                     continue
                 if kind == "hold":
                     what, changed, now_held = vk
@@ -4800,7 +5059,8 @@ class App:
                 **{f"game_{k}": bool(v.get()) for k, v in self.v_game.items()},
                 "tips_on": bool(self.v_tips.get()), "precise_timing": bool(self.v_precise.get()),
                 "diag_on": bool(self.v_diag.get()), "stop_on_target_exit": bool(self.v_stop_target.get()),
-                "hold_release_focus": bool(self.v_hold_focus.get()), "hold_fixed": self.v_hold_fixed.get().strip(), "tips_delay": clamp_int(self.v_tips_delay, 100, 5000, 1000),
+                "hold_release_focus": bool(self.v_hold_focus.get()), "hold_fixed": self.v_hold_fixed.get().strip(),
+                "panic_exit": bool(self.v_panic_exit.get()), "count_apps": bool(self.v_count_apps.get()), "tips_delay": clamp_int(self.v_tips_delay, 100, 5000, 1000),
             })
             try:
                 s["awake_minutes"] = max(0.5, min(120.0, float(self.v_awake_min.get())))

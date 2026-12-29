@@ -21,3 +21,4 @@ settings.json.bak
 settings.json.tmp
 settings.json.unreadable-*
 diagnostics/
+tests/reports/

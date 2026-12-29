@@ -15,6 +15,8 @@ Pure Python 3 + Tkinter + Win32 (via `ctypes`). No third-party packages, and it 
 - **Keep awake:** stops sleep, lock and "Away" with a tiny idle nudge. It never types a character.
 - **Game mode:** mutes the Windows key and the Sticky/Filter/Toggle/Mouse Keys and High Contrast shortcuts for the current session, and restores them exactly afterwards.
 - **Click stats:** lifetime clicks split into physical vs virtual (sent by ClunkyClicker or by other programs), per button and per device. Logitech Unifying/Nano receivers are asked which mouse is paired.
+- **Emergency stop:** one hotkey (none by default) stops the autoclicker, macros, rate test, inversion and held keys at once, even if the window has frozen; optionally closes the app too.
+- **Clicks by app** (optional): see which programs your clicks went to; desktop, taskbar and other parts of Windows are grouped as "Windows".
 - **Quality of life:** system tray, start with Windows, single instance, global hotkeys (also from on-screen / touch keyboards, or picked from a list), light/dark/match-Windows themes, tooltips, and a built-in user guide (F1).
 - **Safety & troubleshooting:** stops clicking if the app being clicked closes or crashes; an optional diagnostics log (click rate and timing, memory, freezes, crashes, errors) and a one-click "Save diagnostics" zip with paths and user names removed.
 - **Light on resources:** about 35 MB of RAM, ~0% CPU idle or clicking at 15 ms.
@@ -41,6 +43,10 @@ ClunkyClicker is portable: settings, stats, macros and screenshots are stored ne
 - Some games running as administrator only accept input from programs that also run as administrator.
 - Online games with anti-cheat may block or flag injected input. Use ClunkyClicker in single-player games.
 - Unsigned builds may trigger a SmartScreen warning (More info → Run anyway).
+
+## Tests
+
+`python tests\run_all.py` runs the full automated suite (features, how they work together, and performance: CPU, memory, handles, input delay, disk, bounded queues). See [tests/README.md](../tests/README.md).
 
 ## Repository layout
 
