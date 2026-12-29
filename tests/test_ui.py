@@ -22,9 +22,16 @@ def scenario(app):
     on_ui(app, lambda: settings.wheel(-360))
     time.sleep(0.3)
     R.check("mouse wheel scrolls the page", settings.canvas.yview()[0] > before, str(settings.canvas.yview()))
-    on_ui(app, lambda: app.root.geometry(""))
+    on_ui(app, app._fit_to_monitor)
+    time.sleep(0.5)
+    h = app.root.winfo_height()
+    R.check("a window you made smaller stays that size (not re-expanded)", abs(h - 520) <= 3, f"height {h}")
+    saved = on_ui(app, app._window_size_to_save)
+    R.check("your smaller size is remembered", saved.endswith("x520") or saved.endswith("x521"), saved)
+    on_ui(app, app.reset_window_size)
     time.sleep(0.8)
-    R.check("back to full size: scroll bar gone", not settings.bar_shown)
+    R.check("Reset window size: full size, scroll bar gone",
+            not settings.bar_shown and on_ui(app, app._window_size_to_save) == "")
     # taller than the screen: clamp to the monitor's work area
     hwnd = int(app.root.wm_frame(), 16)
     work = cc.window_work_area(hwnd)

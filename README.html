@@ -414,7 +414,7 @@
     <tr><td>My mouse shows as a receiver or "Wireless Mouse"</td><td>Logitech receivers are asked which mouse is paired a couple of seconds after ClunkyClicker starts (the mouse may need to be awake). Some mice only report a generic name, and other brands may not answer at all. Double-click the row on the Click stats tab and give it a name.</td></tr>
     <tr><td>The game crashes or freezes after running a while</td><td>Very fast clicking (1 ms, Double = about 1,500–2,000 clicks a second) can be more than some games keep up with, and their memory keeps growing until they crash. Run <a href="#maxrate">Find max rate</a> on the game to see the fastest speed it keeps up with, or try Single instead of Double, or 4–10 ms, and turn off the game's own particles or effects if it has them. The <a href="#diag">Diagnostics log</a> records what happened.</td></tr>
     <tr><td>Something is still clicking or moving and you want it all to stop</td><td>Press your <a href="#panic">Emergency stop</a> key (set one first on the Hotkeys &amp; settings tab), or slam the mouse into the top-left corner.</td></tr>
-    <tr><td>The window doesn't fit on a smaller monitor</td><td>It shrinks to the screen and the tabs scroll: use the scroll bar or mouse wheel to see the rest.</td></tr>
+    <tr><td>The window doesn't fit on a smaller monitor</td><td>It shrinks to the screen and the tabs scroll: use the scroll bar or mouse wheel to see the rest. To get the full size back on a bigger screen, click <b>Reset window size</b> on the Hotkeys &amp; settings tab.</td></tr>
     <tr><td>A key or mouse button seems stuck down</td><td>Press it once, or press the Hold hotkey (<kbd>Insert</kbd>) on its own, or click the <b>Held</b> status box. Closing ClunkyClicker lets go of everything too.</td></tr>
     <tr><td>Windows Defender flags the .exe</td><td>That's a false positive common with home-built Python programs. Allow it, or run <code>clunkyclicker.pyw</code> directly with Python.</td></tr>
   </table>
@@ -430,6 +430,7 @@
   <p>Then click <b>Save diagnostics…</b> to bundle the log, basic system info (Windows version, CPU count, RAM, monitor sizes), your settings and click totals into one <code>.zip</code> in the <code>diagnostics</code> folder, ready to send to whoever is helping you. Folder paths and user names are removed, and window titles are never recorded. Turn the log off again when you're done.</p>
   <h3>Small screens</h3>
   <p>If a monitor is too short for the whole window (a laptop, a lower resolution), ClunkyClicker shrinks the window to fit the screen it's on, and each tab gets a scroll bar when needed. Scroll with the mouse wheel. Move it back to a bigger screen and it returns to full size.</p>
+  <p>You can also make the window smaller yourself: drag its bottom edge up and scroll the pages. ClunkyClicker remembers that size next time and only steps in if the window would run off the screen. <b>Reset window size</b> (bottom of the Hotkeys &amp; settings tab) brings back the full size.</p>
   <h3 id="tests">Automated tests</h3>
   <p>The <code>tests</code> folder has a repeatable test suite that checks every feature, and the features together, after a change: <code>python tests\run_all.py</code>. It takes about 8–10 minutes; don't touch the mouse or keyboard while it runs. It closes a running ClunkyClicker first and starts it again afterwards, uses temporary settings and stats, and only clicks its own test windows. It also measures CPU, memory, handles, input delay and disk use, checks nothing grows without limit, and compares the numbers with the previous run. Reports are saved in <code>tests\reports</code>.</p>
   <h3>Rebuilding from source</h3>
@@ -438,6 +439,6 @@
 </section>
 
 </main>
-<footer>ClunkyClicker 1.6.1</footer>
+<footer>ClunkyClicker 1.6.2</footer>
 </body>
 </html>

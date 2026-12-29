@@ -27,7 +27,7 @@ from tkinter import ttk, filedialog, messagebox
 import tkinter.font as tkfont
 
 APP = "ClunkyClicker"
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 
 if sys.platform != "win32":
     sys.exit("ClunkyClicker runs on Windows only.")
@@ -1231,7 +1231,7 @@ DEFAULTS = {
     "tips_on": True, "tips_delay": 1000, "precise_timing": False,
     "diag_on": False, "stop_on_target_exit": True,
     "hk_hold": "INSERT", "hold_release_focus": True, "hold_fixed": "",
-    "hk_panic": "NONE", "panic_exit": False, "count_apps": False,
+    "hk_panic": "NONE", "panic_exit": False, "count_apps": False, "win_size": "",
 }
 
 HOTKEY_KEYS = ["hk_clicker", "hk_invert", "hk_macro", "hk_capture", "hk_shot", "hk_game", "hk_hold", "hk_panic"]
@@ -3170,7 +3170,7 @@ class App:
             setattr(self, attr, page.body)
         self.root.bind_all("<MouseWheel>", self._on_wheel, add="+")
         self._fit_after = None
-        self._fit_clamped = False
+        self._fit_h = None  # height this picked to fit a smaller screen (None: your size / full size)
         self.root.bind("<Configure>", lambda e: e.widget is self.root and self._schedule_fit(), add="+")
         self._build_settings()  # first: creates shared vars (failsafe, beep, keep-awake)
         self._build_clicker()
@@ -3188,6 +3188,8 @@ class App:
         self.apply_theme()
         self.root.after(5000, self._watch_system_theme)
         self.root.attributes("-topmost", bool(self.s["topmost"]))
+        if re.fullmatch(r"\d{2,5}x\d{2,5}", self.s.get("win_size") or ""):
+            self.root.geometry(self.s["win_size"])  # the size you last left it at (kept on screen by _fit)
 
         self.hooks = InputHooks(lambda vk: self.events.put(("key", vk)))
         self.hooks.start()
@@ -3825,6 +3827,10 @@ class App:
         bottom.pack(fill="x", pady=(6, 0))
         self.btn_guide = ttk.Button(bottom, text="User guide (F1)", command=self.open_guide)
         self.btn_guide.pack(side="left")
+        b_size = ttk.Button(bottom, text="Reset window size", command=self.reset_window_size)
+        b_size.pack(side="left", padx=(6, 0))
+        self.tips.add(b_size, "Make the window its full size again. Drag its edges to make it smaller; the pages scroll "
+                              "(mouse wheel) and that size is remembered.")
         ttk.Label(bottom, text=f"Settings, macros, screenshots and stats live in {APP_DIR}",
                   style="Muted.TLabel").pack(side="left", padx=(10, 0))
 
@@ -4233,8 +4239,10 @@ class App:
         self._fit_after = self.root.after(400, self._fit_to_monitor)  # once the window stops moving
 
     def _fit_to_monitor(self):
-        """Keep the window no taller than the screen it's on; the pages scroll for the rest. Moving back to a
-        bigger screen restores the full size."""
+        """Keep the window on the screen it's on. It only steps in when the window runs off the screen
+        (taller than the screen, or past its top or bottom): then it shrinks / moves it and the pages scroll.
+        It never makes a window bigger that you resized yourself. Moving back to a bigger screen restores the
+        full size only if the window is still at the size this picked."""
         self._fit_after = None
         try:
             if self.root.state() != "normal":
@@ -4243,21 +4251,47 @@ class App:
             r = RECT()
             user32.GetWindowRect(hwnd, ctypes.byref(r))
             work = window_work_area(hwnd)
-            frame = (r.bottom - r.top) - self.root.winfo_height()  # title bar + borders
-            natural = self.root.winfo_reqheight() + frame
+            outer = r.bottom - r.top
+            frame = outer - self.root.winfo_height()  # title bar + borders
             avail = work.bottom - work.top
-            if natural > avail or (r.bottom - r.top) > avail:  # too tall for this screen
-                h = avail - frame
-                if abs(self.root.winfo_height() - h) > 2 or r.top != work.top:
-                    self.root.geometry(f"{self.root.winfo_width()}x{h}+{r.left}+{work.top}")
-                    self._fit_clamped = True
-            elif self._fit_clamped:
-                self._fit_clamped = False
-                self.root.geometry("")  # back to the natural size
+            natural = self.root.winfo_reqheight() + frame
+            if outer > avail or r.bottom > work.bottom or r.top < work.top:
+                h = min(self.root.winfo_height(), avail - frame)
+                y = max(work.top, min(r.top, work.bottom - (h + frame)))
+                self.root.geometry(f"{self.root.winfo_width()}x{h}+{r.left}+{y}")
+                if h < self.root.winfo_height():
+                    self._fit_h = h  # this size was our choice, not yours
+            elif (self._fit_h is not None and abs(self.root.winfo_height() - self._fit_h) <= 2
+                  and natural <= avail):
+                self._fit_h = None
+                self.root.geometry("")  # bigger screen again and you haven't resized it: full size
                 if r.top + natural > work.bottom:
                     self.root.geometry(f"+{r.left}+{max(work.top, work.bottom - natural)}")
         except (tk.TclError, ValueError, OSError):
             pass
+
+    def reset_window_size(self):
+        self._fit_h = None
+        self.s["win_size"] = ""
+        self.root.geometry("")
+        self._schedule_fit()
+        self.info("Window back to its full size")
+
+    def _window_size_to_save(self):
+        """'WxH' when you made the window smaller than its full size, else '' (full size)."""
+        try:
+            if not self.root.winfo_ismapped():  # not shown yet / hidden in the tray: keep what was saved
+                return self.s.get("win_size", "")
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+            if w < 300 or h < 200:
+                return self.s.get("win_size", "")
+            if self._fit_h is not None and abs(h - self._fit_h) <= 2:
+                return self.s.get("win_size", "")  # our own shrink for a small screen: keep what you had
+            if h < self.root.winfo_reqheight() - 4 or w < self.root.winfo_reqwidth() - 4:
+                return f"{w}x{h}"
+        except tk.TclError:
+            pass
+        return ""
 
     # ---------------- hold keys ----------------
     def _apply_hold_fixed(self):
@@ -5060,7 +5094,8 @@ class App:
                 "tips_on": bool(self.v_tips.get()), "precise_timing": bool(self.v_precise.get()),
                 "diag_on": bool(self.v_diag.get()), "stop_on_target_exit": bool(self.v_stop_target.get()),
                 "hold_release_focus": bool(self.v_hold_focus.get()), "hold_fixed": self.v_hold_fixed.get().strip(),
-                "panic_exit": bool(self.v_panic_exit.get()), "count_apps": bool(self.v_count_apps.get()), "tips_delay": clamp_int(self.v_tips_delay, 100, 5000, 1000),
+                "panic_exit": bool(self.v_panic_exit.get()), "count_apps": bool(self.v_count_apps.get()),
+                "win_size": self._window_size_to_save(), "tips_delay": clamp_int(self.v_tips_delay, 100, 5000, 1000),
             })
             try:
                 s["awake_minutes"] = max(0.5, min(120.0, float(self.v_awake_min.get())))
