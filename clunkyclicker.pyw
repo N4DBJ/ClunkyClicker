@@ -27,7 +27,7 @@ from tkinter import ttk, filedialog, messagebox
 import tkinter.font as tkfont
 
 APP = "ClunkyClicker"
-VERSION = "1.5.9"
+VERSION = "1.6.0"
 
 if sys.platform != "win32":
     sys.exit("ClunkyClicker runs on Windows only.")
@@ -66,6 +66,15 @@ SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 7
 SM_CXSCREEN, SM_CYSCREEN = 0, 1
 MSG_SET_MOUSE_HOOK = WM_APP + 1
 MSG_PING = WM_APP + 4          # watchdog: is the hook thread still answering?
+MSG_UPDATE_MOUSE = WM_APP + 5  # (re)check whether the mouse hook is needed (inversion or a held mouse button)
+MSG_RELEASE_HOLD = WM_APP + 6  # let go of every held key / button
+
+# mouse buttons as virtual-key codes (for Hold), with their SendInput down/up flags and X-button number
+MOUSE_VKS = {1: "LMB", 2: "RMB", 4: "MMB", 5: "MOUSE4", 6: "MOUSE5"}
+MOUSE_VK_FLAGS = {1: (0x0002, 0x0004, 0), 2: (0x0008, 0x0010, 0), 4: (0x0020, 0x0040, 0),
+                  5: (0x0080, 0x0100, 1), 6: (0x0080, 0x0100, 2)}
+MOUSE_BTN_MSG = {0x201: (1, True), 0x202: (1, False), 0x204: (2, True), 0x205: (2, False),
+                 0x207: (4, True), 0x208: (4, False)}
 
 MAGIC = 0xC1A7C1A7  # dwExtraInfo tag on every event we inject, so our own hook ignores it
 
@@ -115,6 +124,8 @@ class INPUT(ctypes.Structure):
 
 HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wt.WPARAM, wt.LPARAM)
 
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wt.HINSTANCE, wt.DWORD]
 user32.SetWindowsHookExW.restype = wt.HANDLE
 user32.UnhookWindowsHookEx.argtypes = [wt.HANDLE]
@@ -446,6 +457,7 @@ VK.update({
     "NUM.": 0x6E, "NUM/": 0x6F, "`": 0xC0, "-": 0xBD, "=": 0xBB, "[": 0xDB, "]": 0xDD,
     "\\": 0xDC, ";": 0xBA, "'": 0xDE, ",": 0xBC, ".": 0xBE, "/": 0xBF,
 })
+VK.update({"LMB": 1, "RMB": 2, "MMB": 4, "MOUSE4": 5, "MOUSE5": 6})
 VK_NAME = {}
 for _k, _v in VK.items():
     VK_NAME.setdefault(_v, _k)
@@ -461,7 +473,8 @@ _PRETTY = {"SCROLLLOCK": "Scroll Lock", "PRINTSCREEN": "Print Screen", "PAGEUP":
            "CAPSLOCK": "Caps Lock", "NUMLOCK": "Num Lock", "BACKSPACE": "Backspace", "INSERT": "Insert",
            "DELETE": "Delete", "HOME": "Home", "END": "End", "PAUSE": "Pause", "SPACE": "Space", "ENTER": "Enter",
            "LSHIFT": "Left Shift", "RSHIFT": "Right Shift", "LCTRL": "Left Ctrl", "RCTRL": "Right Ctrl",
-           "LALT": "Left Alt", "RALT": "Right Alt"}
+           "LALT": "Left Alt", "RALT": "Right Alt", "LMB": "Left mouse", "RMB": "Right mouse",
+           "MMB": "Middle mouse", "MOUSE4": "Mouse 4", "MOUSE5": "Mouse 5"}
 
 
 def pretty_key(name):
@@ -470,6 +483,18 @@ def pretty_key(name):
     if name.startswith("NUM") and len(name) > 3:
         return "Num " + name[3:]
     return name
+
+
+_SHORT = {"INSERT": "Ins", "DELETE": "Del", "PAGEUP": "PgUp", "PAGEDOWN": "PgDn", "SCROLLLOCK": "ScrLk",
+          "PRINTSCREEN": "PrtSc", "BACKSPACE": "Bksp", "CAPSLOCK": "Caps", "NUMLOCK": "NumLk", "PAUSE": "Pause",
+          "LSHIFT": "LShift", "RSHIFT": "RShift", "LCTRL": "LCtrl", "RCTRL": "RCtrl", "LALT": "LAlt", "RALT": "RAlt",
+          "SHIFT": "Shift", "CTRL": "Ctrl", "ALT": "Alt", "SPACE": "Space", "ENTER": "Enter", "LMB": "LMB",
+          "RMB": "RMB", "MMB": "MMB", "MOUSE4": "M4", "MOUSE5": "M5", "HOME": "Home", "END": "End"}
+
+
+def short_key(name):
+    """Compact key name for the status boxes."""
+    return _SHORT.get(name, pretty_key(name))
 
 
 def parse_key(text):
@@ -579,11 +604,17 @@ class MoveInjector(threading.Thread):
     so the thread blocks itself (and with it the hotkeys and any clicking thread)."""
 
     def __init__(self):
-        super().__init__(daemon=True, name="invert-move")
+        super().__init__(daemon=True, name="input-sender")
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.dx = self.dy = 0
         self.recenter = False
+        self.presses = []  # (vk, down) for Hold: key or mouse button presses / releases
+
+    def press(self, vk, down):
+        with self.lock:
+            self.presses.append((vk, down))
+        self.wake.set()
 
     def add(self, dx, dy, recenter=False):
         with self.lock:
@@ -605,6 +636,18 @@ class MoveInjector(threading.Thread):
                 dx, dy, rc = self.dx, self.dy, self.recenter
                 self.dx = self.dy = 0
                 self.recenter = False
+                presses, self.presses = self.presses, []
+            for vk, down in presses:
+                try:
+                    if vk in MOUSE_VK_FLAGS:
+                        fd, fu, xb = MOUSE_VK_FLAGS[vk]
+                        _send(_mouse_input(fd if down else fu, data=xb))
+                    elif down:
+                        key_down(vk)
+                    else:
+                        key_up(vk)
+                except Exception:
+                    DIAG.error("hold key press")
             try:
                 if dx or dy:
                     mouse_rel_move(dx, dy)
@@ -629,6 +672,15 @@ class InputHooks(threading.Thread):
         self.invert_x = False
         self.invert_y = True
         self.recenter = False
+        self.inv_on = False
+        # Hold: lock keys / mouse buttons you're holding when the Hold hotkey is pressed
+        self.hold_vk = None        # the Hold hotkey
+        self.no_lock = set()       # keys that are never locked (ClunkyClicker's other hotkeys)
+        self.hold_fixed = []       # keys / buttons to hold when the hotkey is pressed with nothing held
+        self.locked = {}           # vk -> "down" (still physically held) | "kept" (release swallowed) |
+                                   #       "virtual" (pressed by us) | "repress" (pressed again: next release ends it)
+        self.capturing = False     # the app is waiting for a new hotkey: don't act on Hold
+        self.on_event = None       # callback(kind, data) to the app (runs on this thread: must be quick)
         self.mover = MoveInjector()
         self.mover.start()
         self.pong = time.monotonic()
@@ -652,7 +704,21 @@ class InputHooks(threading.Thread):
                     self.win_blocked.discard(vk)  # swallow the matching key-up too, so nothing gets stuck
                     return 1
             if not ours:
-                if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                is_down = wparam in (WM_KEYDOWN, WM_SYSKEYDOWN)
+                if is_down and vk == self.hold_vk and vk not in self.down and not self.capturing:
+                    self._hold_hotkey()
+                st = self.locked.get(vk)
+                if st:
+                    if is_down and st in ("kept", "virtual"):
+                        self.locked[vk] = "repress"  # pressed again: its next release ends the hold
+                    elif not is_down and st == "down":
+                        self.locked[vk] = "kept"  # you let go: swallow the release so it stays held
+                        self.down.discard(vk)
+                        return 1
+                    elif not is_down and st == "repress":
+                        del self.locked[vk]
+                        self._hold_changed("released", [vk])
+                if is_down:
                     if vk not in self.down:
                         self.down.add(vk)
                         try:
@@ -667,7 +733,25 @@ class InputHooks(threading.Thread):
     # owns the hooks) must never send input itself: that input would wait for this thread's own hook and
     # deadlock it, freezing the hotkeys and any clicking thread whose input then waits forever too.
     def _ms(self, code, wparam, lparam):
-        if code == 0 and wparam == WM_MOUSEMOVE:
+        if code == 0 and wparam != WM_MOUSEMOVE and self.locked:
+            info = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+            if info.dwExtraInfo != MAGIC:
+                if wparam in (0x20B, 0x20C):  # X buttons (back / forward)
+                    btn, is_down = (5 if (info.mouseData >> 16) == 1 else 6), wparam == 0x20B
+                else:
+                    btn, is_down = MOUSE_BTN_MSG.get(wparam, (None, False))
+                st = self.locked.get(btn)
+                if st:
+                    if is_down and st in ("kept", "virtual"):
+                        self.locked[btn] = "repress"
+                    elif not is_down and st == "down":
+                        self.locked[btn] = "kept"
+                        return 1
+                    elif not is_down and st == "repress":
+                        del self.locked[btn]
+                        self._hold_changed("released", [btn])
+                        user32.PostThreadMessageW(self.tid, MSG_UPDATE_MOUSE, 0, 0)
+        if code == 0 and wparam == WM_MOUSEMOVE and self.inv_on:
             info = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
             if info.dwExtraInfo != MAGIC and not (info.flags & LLMHF_INJECTED):
                 cx, cy = get_cursor()
@@ -690,6 +774,52 @@ class InputHooks(threading.Thread):
                 return 1  # block the original (un-inverted) movement
         return user32.CallNextHookEx(None, code, wparam, lparam)
 
+    # ---- Hold (runs on this thread; the actual key / button presses go through self.mover) ----
+    def _hold_hotkey(self):
+        held = [v for v in self.down if v != self.hold_vk and v not in self.no_lock and v not in (0x5B, 0x5C)
+                and v not in self.locked]
+        held += [v for v in MOUSE_VKS if v not in self.locked and user32.GetAsyncKeyState(v) & 0x8000]
+        if held:
+            for v in held:
+                self.locked[v] = "down"
+            self._hold_changed("locked", held)
+        elif self.locked:
+            self._release_hold("hotkey")
+        elif self.hold_fixed:
+            fixed = [v for v in self.hold_fixed if v not in self.locked]
+            for v in fixed:
+                self.locked[v] = "virtual"
+                self.mover.press(v, True)
+            self._hold_changed("locked (fixed keys)", fixed)
+        if any(v in MOUSE_VKS for v in self.locked):
+            user32.PostThreadMessageW(self.tid, MSG_UPDATE_MOUSE, 0, 0)
+
+    def _release_hold(self, reason):
+        if not self.locked:
+            return
+        gone = list(self.locked)
+        for v, st in self.locked.items():
+            if st in ("kept", "virtual"):  # Windows thinks it's still down: send the release
+                self.mover.press(v, False)
+        self.locked.clear()  # "down" / "repress": your own release will come through normally
+        self._hold_changed(f"released ({reason})", gone)
+        user32.PostThreadMessageW(self.tid, MSG_UPDATE_MOUSE, 0, 0)
+
+    def _hold_changed(self, what, vks):
+        if self.on_event:
+            try:
+                self.on_event("hold", (what, [vk_name(v) for v in vks], [vk_name(v) for v in self.locked]))
+            except Exception:
+                DIAG.error("hold event")
+
+    def _update_mouse_hook(self):
+        self._set_mouse_hook(self.inv_on or any(v in MOUSE_VKS for v in self.locked))
+
+    def release_hold(self):
+        """From any thread: let go of everything held."""
+        if self.tid:
+            user32.PostThreadMessageW(self.tid, MSG_RELEASE_HOLD, 0, 0)
+
     def _set_mouse_hook(self, on):
         if on and not self.ms_hook:
             self.ms_hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._ms_proc, self.hmod, 0)
@@ -706,8 +836,15 @@ class InputHooks(threading.Thread):
         self.ready.set()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             if msg.message == MSG_SET_MOUSE_HOOK:
-                self._set_mouse_hook(bool(msg.wParam))
+                self.inv_on = bool(msg.wParam)
+                self._update_mouse_hook()
                 self.mover.clear()
+                continue
+            if msg.message == MSG_UPDATE_MOUSE:
+                self._update_mouse_hook()
+                continue
+            if msg.message == MSG_RELEASE_HOLD:
+                self._release_hold("app")
                 continue
             if msg.message == MSG_PING:
                 self.pong = time.monotonic()
@@ -719,7 +856,7 @@ class InputHooks(threading.Thread):
             user32.UnhookWindowsHookEx(self.kb_hook)
 
     def set_inversion(self, on):
-        """Mouse hook is only installed while inversion is on (zero overhead otherwise)."""
+        """Mouse hook is only installed while inversion is on or a mouse button is held (zero overhead otherwise)."""
         self.ready.wait(2)
         user32.PostThreadMessageW(self.tid, MSG_SET_MOUSE_HOOK, 1 if on else 0, 0)
 
@@ -1021,9 +1158,10 @@ DEFAULTS = {
     "game_toggle": True, "game_mouse": True, "game_contrast": True,
     "tips_on": True, "tips_delay": 1000, "precise_timing": False,
     "diag_on": False, "stop_on_target_exit": True,
+    "hk_hold": "INSERT", "hold_release_focus": True, "hold_fixed": "",
 }
 
-HOTKEY_KEYS = ["hk_clicker", "hk_invert", "hk_macro", "hk_capture", "hk_shot", "hk_game"]
+HOTKEY_KEYS = ["hk_clicker", "hk_invert", "hk_macro", "hk_capture", "hk_shot", "hk_game", "hk_hold"]
 AWAKE_METHODS = ["Mouse wiggle (1 px and back)", "F15 key (types nothing)"]
 
 
@@ -2694,6 +2832,7 @@ TIPS_BY_TEXT = {
     "User guide (F1)": "Open the full ClunkyClicker guide (with screenshots) in your browser. F1 opens it from anywhere in this window, and it's in the tray menu too.",
     "Stop clicking if the app being clicked": "Safety: when the window you're autoclicking into closes or crashes, stop "
                                               "clicking, so the clicks don't land on whatever is underneath.",
+
     "Find max rate": "Test which click speed the app under the cursor can keep up with: runs faster and faster steps "
                      "and measures its memory, CPU and how long it takes to catch up after each one.",
     "Diagnostics log": "Writes a small troubleshooting log (diagnostics folder next to the app): click rate and timing, "
@@ -2932,6 +3071,7 @@ class App:
         self.hooks.start()
         self.hooks.ready.wait(2)
         self._sync_invert_opts()
+        self._apply_hotkeys()  # again, now that the hooks exist (Hold hotkey and fixed keys)
         self.tray = TrayCounter(self.stats, lambda kind, payload: self.events.put((kind, payload)))
         self.tray.start()
         self.tray.ready.wait(3)
@@ -2943,6 +3083,9 @@ class App:
         threading.excepthook = lambda a: DIAG.error(f"thread {a.thread.name if a.thread else '?'}", a.exc_value)
         sys.excepthook = lambda et, ev, tb: DIAG.error("main", ev)
         self._last_toggle = 0.0
+        self.held_names = []
+        self._hold_fg = None
+        self.hooks.on_event = lambda kind, data: self.events.put((kind, data))
         self.ratetest = None
         self.rt_win = None
         self.watchdog = Watchdog(self)
@@ -2977,13 +3120,15 @@ class App:
         mk = lambda: tk.Label(bar, text="", width=13, relief="raised", bd=2, cursor="hand2",
                               font=("Segoe UI", 10, "bold"))
         self.lbl_click, self.lbl_macro, self.lbl_inv, self.lbl_awake, self.lbl_game = mk(), mk(), mk(), mk(), mk()
+        self.lbl_hold = mk()
+        self.lbl_hold.bind("<Button-1>", lambda e: self.hooks.release_hold())
         # The status boxes are buttons too: click to toggle.
         self.lbl_click.bind("<Button-1>", lambda e: self._ui_toggle_clicker())
         self.lbl_macro.bind("<Button-1>", lambda e: self._ui_toggle_macro())
         self.lbl_inv.bind("<Button-1>", lambda e: self.toggle_invert())
         self.lbl_awake.bind("<Button-1>", lambda e: self.toggle_awake())
         self.lbl_game.bind("<Button-1>", lambda e: self.toggle_game())
-        for w in (self.lbl_click, self.lbl_macro, self.lbl_inv, self.lbl_awake, self.lbl_game):
+        for w in (self.lbl_click, self.lbl_macro, self.lbl_inv, self.lbl_hold, self.lbl_awake, self.lbl_game):
             w.pack(side="left", padx=(0, 6), ipady=4, expand=True, fill="x")
         self.lbl_info = ttk.Label(self.root, text="", style="Muted.TLabel")
         self.lbl_info.pack(fill="x", padx=10)
@@ -3456,7 +3601,8 @@ class App:
         g.pack(fill="x")
         rows = [("hk_clicker", "Start / stop autoclicker"), ("hk_invert", "Toggle mouse inversion"),
                 ("hk_macro", "Start / stop macro"), ("hk_capture", "Add click step at cursor (macro)"),
-                ("hk_shot", "Take screenshot"), ("hk_game", "Toggle Game mode")]
+                ("hk_shot", "Take screenshot"), ("hk_game", "Toggle Game mode"),
+                ("hk_hold", "Hold the keys / mouse buttons you're holding")]
         for r, (key, label) in enumerate(rows):
             ttk.Label(g, text=label).grid(row=r, column=0, sticky="w", pady=2)
             ttk.Label(g, textvariable=self.v_hk[key], width=12, relief="sunken", anchor="center").grid(row=r, column=1, padx=8)
@@ -3466,6 +3612,25 @@ class App:
         self.v_awake_min = tk.StringVar(value=self.s["awake_minutes"])
         self.v_awake_method = tk.StringVar(value=self.s["awake_method"] if self.s["awake_method"] in AWAKE_METHODS
                                            else AWAKE_METHODS[0])
+        gh = ttk.LabelFrame(f, text="Hold keys (e.g. W to keep walking, Shift to keep running)", padding=8)
+        gh.pack(fill="x", pady=(8, 0))
+        self.lbl_hold_help = ttk.Label(gh, wraplength=620, justify="left")
+        self.lbl_hold_help.grid(row=0, column=0, columnspan=3, sticky="w")
+        self.v_hold_focus = tk.BooleanVar(value=self.s.get("hold_release_focus", True))
+        ttk.Checkbutton(gh, text="Let go of held keys when I switch to another window (Alt+Tab etc.)",
+                        variable=self.v_hold_focus, command=self._snapshot).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ttk.Label(gh, text="Keys to hold when nothing is held:").grid(row=2, column=0, sticky="w", pady=(4, 0))
+        self.v_hold_fixed = tk.StringVar(value=self.s.get("hold_fixed", ""))
+        e_fixed = ttk.Entry(gh, textvariable=self.v_hold_fixed, width=24)
+        e_fixed.grid(row=2, column=1, sticky="w", padx=4, pady=(4, 0))
+        e_fixed.bind("<FocusOut>", lambda e: (self._apply_hold_fixed(), self._snapshot()))
+        e_fixed.bind("<Return>", lambda e: (self._apply_hold_fixed(), self._snapshot()))
+        ttk.Label(gh, text="e.g. W  or  W, LSHIFT  or  LMB (blank = off)", style="Muted.TLabel").grid(
+            row=2, column=2, sticky="w", pady=(4, 0))
+        self.tips.add(e_fixed, "Optional. Keys or mouse buttons (LMB, RMB, MMB, MOUSE4, MOUSE5) to hold when you press the "
+                               "Hold hotkey without holding anything. Press the hotkey again (or the key itself) to let go. "
+                               "Separate several with commas.")
+
         ga = ttk.LabelFrame(f, text="Keep awake", padding=8)
         ga.pack(fill="x", pady=(8, 0))
         ttk.Checkbutton(ga, text="Keep the PC from sleeping, locking or showing me as Away",
@@ -3810,6 +3975,8 @@ class App:
         self.tips.add(self.lbl_click, lambda: f"Autoclicker. Click to start/stop (2 s delay). Hotkey: {hk('hk_clicker')}.")
         self.tips.add(self.lbl_macro, lambda: f"Macro. Click to run/stop (2 s delay). Hotkey: {hk('hk_macro')}.")
         self.tips.add(self.lbl_inv, lambda: f"Mouse inversion. Click to turn on/off. Hotkey: {hk('hk_invert')}.")
+        self.tips.add(self.lbl_hold, lambda: (f"Hold keys: hold a key or mouse button and press {hk('hk_hold')} to keep it "
+                                              f"held. Press the key again to let go. Click here to let go of everything."))
         self.tips.add(self.lbl_awake, "Keep awake. Click to turn on/off; settings are on the Hotkeys & settings tab.")
         self.tips.add(self.lbl_game, "Game mode: mutes the Windows key and accessibility shortcuts. Click to turn on/off.")
         for w in (self.counter_bar, self.lbl_total, self.lbl_split):
@@ -3870,6 +4037,34 @@ class App:
     def _game_opts_changed(self):
         if self.game_active:
             self.set_game(True, quiet=True)
+
+    # ---------------- hold keys ----------------
+    def _apply_hold_fixed(self):
+        vks = []
+        for part in re.split(r"[,+\s]+", self.v_hold_fixed.get().strip()) if hasattr(self, "v_hold_fixed") else []:
+            if not part:
+                continue
+            try:
+                v = parse_key(part)
+            except ValueError:
+                self.info(f"Hold: unknown key {part!r} (examples: W, LSHIFT, SPACE, LMB)")
+                continue
+            if v not in vks and v not in (0x5B, 0x5C):
+                vks.append(v)
+        self.hooks.hold_fixed = vks
+
+    def _foreground_root(self):
+        return user32.GetAncestor(user32.GetForegroundWindow(), 2) or None
+
+    def _hold_focus_check(self):
+        """Let go of held keys when a different window comes to the front (not ClunkyClicker's own)."""
+        if not self.held_names or not self._hold_fg or not self.v_hold_focus.get():
+            return
+        fg = self._foreground_root()
+        if fg and fg != self._hold_fg and window_pid(fg) != os.getpid():
+            DIAG.log("TOGGLE", "hold: another window came to the front, letting go")
+            self._hold_fg = None
+            self.hooks.release_hold()
 
     # ---------------- rate test ----------------
     def open_rate_test(self):
@@ -4341,7 +4536,8 @@ class App:
 
     HOTKEY_LABELS = {"hk_clicker": "Start / stop autoclicker", "hk_invert": "Toggle mouse inversion",
                      "hk_macro": "Start / stop macro", "hk_capture": "Add click step at cursor (macro)",
-                     "hk_shot": "Take screenshot", "hk_game": "Toggle Game mode"}
+                     "hk_shot": "Take screenshot", "hk_game": "Toggle Game mode",
+                     "hk_hold": "Hold the keys / mouse buttons you're holding"}
 
     @staticmethod
     def _picker_keys():
@@ -4358,6 +4554,7 @@ class App:
         so the hotkey can be set with just a mouse or touchscreen."""
         self._close_hotkey_picker()
         self.capturing_hotkey = key
+        self.hooks.capturing = True
         self.v_hk[key].set("press a key…")
         win = tk.Toplevel(self.root)
         win.withdraw()
@@ -4402,6 +4599,7 @@ class App:
     def _assign_hotkey(self, key, name):
         """name: a key name, "NONE" for no hotkey, or None to cancel."""
         self.capturing_hotkey = None
+        self.hooks.capturing = False
         self._close_hotkey_picker()
         if name is None:
             self.v_hk[key].set(self.s[key])
@@ -4425,6 +4623,19 @@ class App:
                 self.hotkeys[parse_key(self.v_hk[key].get())] = fn
             except Exception:
                 pass
+        if getattr(self, "hooks", None) is not None:
+            try:
+                self.hooks.hold_vk = None if self.v_hk["hk_hold"].get() == "NONE" else parse_key(self.v_hk["hk_hold"].get())
+            except Exception:
+                self.hooks.hold_vk = None
+            self.hooks.no_lock = {v for v in self.hotkeys}
+            self._apply_hold_fixed()
+        hk = pretty_key(self.v_hk["hk_hold"].get())
+        if getattr(self, "lbl_hold_help", None) is not None:
+            self.lbl_hold_help.config(text=(
+                f"Hold a key or mouse button (or several), press {hk}, and let go: it stays held. Press that key again "
+                f"to let go of it, or press {hk} on its own to let go of everything." if hk != "NONE" else
+                "Set a Hold hotkey above to use this."))
         self.btn_click.config(text=f"Start ({self.v_hk['hk_clicker'].get()})")
         self.lbl_cap.config(text=f"Hover a spot and press {self.v_hk['hk_capture'].get()} to add a step:")
 
@@ -4435,6 +4646,17 @@ class App:
                 kind, vk = self.events.get_nowait()
                 if kind == "info":
                     self.info(vk)
+                    continue
+                if kind == "hold":
+                    what, changed, now_held = vk
+                    first = not self.held_names and now_held
+                    self.held_names = now_held
+                    if first:
+                        self._hold_fg = self._foreground_root()
+                    DIAG.log("TOGGLE", f"hold {what}: {', '.join(changed)}; now held: {', '.join(now_held) or 'nothing'}")
+                    self.feedback(bool(now_held) and what.startswith("locked"))
+                    if not now_held:
+                        self._hold_fg = None
                     continue
                 if kind == "rt":
                     self._rt_event(vk)
@@ -4492,6 +4714,7 @@ class App:
         game = self.game_active
         self.tray.state.update(clicker=running_click, invert=self.inverting, awake=awake, game=game)
         self._tick += 1
+        self._hold_focus_check()
         if self.root.state() == "withdrawn":  # hidden in the tray: only keep the tray tooltip fresh
             if self._tick % 20 == 1:
                 sn = self.stats.snapshot()
@@ -4512,6 +4735,12 @@ class App:
         self._set(self.btn_click, text=f"Stop ({hk['hk_clicker']})" if running_click else f"Start ({hk['hk_clicker']})")
         self._set(self.btn_macro, text=f"Stop ({hk['hk_macro']})" if running_macro else f"Run ({hk['hk_macro']})")
         self._set(self.btn_inv, text=f"Turn inversion {'OFF' if self.inverting else 'ON'} ({hk['hk_invert']})")
+        held = self.held_names
+        hhk = hk.get("hk_hold", "NONE")
+        held_txt = "Held: " + "+".join(short_key(n) for n in held)
+        self._set(self.lbl_hold, text=(held_txt if len(held_txt) <= 17 else held_txt[:16] + "…") if held
+                  else (f"Hold [{short_key(hhk)}]: off" if hhk != "NONE" else "Hold: off"),
+                  bg="#1f8a8a" if held else self.pal["off_bg"], fg="white" if held else self.pal["off_fg"])
         self._set(self.lbl_awake, text=f"Awake: {'ON' if awake else 'off'}",
                               bg="#8a4fc4" if awake else self.pal["off_bg"], fg="white" if awake else self.pal["off_fg"])
         self._set(self.btn_shot, text=f"Take screenshot ({hk['hk_shot']})")
@@ -4570,7 +4799,8 @@ class App:
                 "game_on": self.game_active,
                 **{f"game_{k}": bool(v.get()) for k, v in self.v_game.items()},
                 "tips_on": bool(self.v_tips.get()), "precise_timing": bool(self.v_precise.get()),
-                "diag_on": bool(self.v_diag.get()), "stop_on_target_exit": bool(self.v_stop_target.get()), "tips_delay": clamp_int(self.v_tips_delay, 100, 5000, 1000),
+                "diag_on": bool(self.v_diag.get()), "stop_on_target_exit": bool(self.v_stop_target.get()),
+                "hold_release_focus": bool(self.v_hold_focus.get()), "hold_fixed": self.v_hold_fixed.get().strip(), "tips_delay": clamp_int(self.v_tips_delay, 100, 5000, 1000),
             })
             try:
                 s["awake_minutes"] = max(0.5, min(120.0, float(self.v_awake_min.get())))
@@ -4607,6 +4837,9 @@ class App:
 
     def quit_app(self):
         DIAG.log("INFO", "ClunkyClicker exiting")
+        if getattr(self, "hooks", None) is not None and self.hooks.locked:
+            self.hooks.release_hold()
+            time.sleep(0.25)  # let the releases go out before the hooks close
         self.watchdog.stop_evt.set()
         self.worker.stop()
         if self.inverting:

@@ -48,7 +48,7 @@
 </div></header>
 <nav><div class="wrap">
   <a href="#start">Getting started</a><a href="#status">Status bar</a><a href="#hotkeys">Hotkeys</a>
-  <a href="#clicker">Autoclicker</a><a href="#macro">Macros</a><a href="#invert">Invert mouse</a>
+  <a href="#clicker">Autoclicker</a><a href="#macro">Macros</a><a href="#hold">Hold keys</a><a href="#invert">Invert mouse</a>
   <a href="#shot">Screenshots</a><a href="#awake">Keep awake</a><a href="#game">Game mode</a><a href="#stats">Click stats</a><a href="#tray">Tray &amp; startup</a><a href="#theme">Light / dark</a><a href="#settings">Settings</a><a href="#perf">Performance</a><a href="#trouble">Troubleshooting</a>
 </div></nav>
 <main>
@@ -94,12 +94,13 @@
     <tr><td><kbd>F9</kbd></td><td>Add a click step at the current cursor position to the macro</td></tr>
     <tr><td><kbd>Scroll Lock</kbd></td><td>Take a screenshot</td></tr>
     <tr><td><i>none</i></td><td>Toggle Game mode. No key is set by default; assign one if you want it.</td></tr>
+    <tr><td><kbd>Insert</kbd></td><td>Hold the keys or mouse buttons you're holding (see <a href="#hold">Hold keys</a>)</td></tr>
   </table>
   <p><b>To change a hotkey:</b> go to the <a href="#settings">Hotkeys &amp; settings</a> tab and click <b>Change…</b> next to it. A small window opens. Either press the new key, or pick it from the list and click <b>Use this key</b>. <b>No hotkey</b> removes it (shown as NONE), and <kbd>Esc</kbd> or <b>Cancel</b> keeps the old one. If another ClunkyClicker hotkey already uses that key, the two swap automatically.</p>
   <figure><img src="{{hotkey_picker}}" alt="Set hotkey window"><figcaption>Setting a hotkey: press a key, or pick one from the list.</figcaption></figure>
   <div class="tip"><b>No physical keyboard?</b> Hotkeys work with the Windows On-Screen Keyboard and the touch keyboard too, both for setting them and for using them. With only a mouse or touchscreen, you can also pick the key from the list, or skip hotkeys and click the status boxes at the top.</div>
   <div class="tip">Lots of games use <kbd>F5</kbd>/<kbd>F9</kbd> for quick-save/quick-load and <kbd>F12</kbd> for Steam screenshots. Keys that games rarely touch are <kbd>Pause</kbd>, <kbd>Scroll Lock</kbd>, <kbd>Insert</kbd> and numpad keys like <kbd>NUM+</kbd> and <kbd>NUM*</kbd>.</div>
-  <p>ClunkyClicker never blocks a key. The game still receives it too.</p>
+  <p>Hotkeys are never blocked: the game still receives them too.</p>
 </section>
 
 <section id="clicker">
@@ -203,6 +204,25 @@
   <h3>Saving and loading</h3>
   <p>The current macro is kept automatically between sessions. Use <b>Save…</b> / <b>Load…</b> to keep several macros as <code>.json</code> files. They go in the <code>macros</code> folder inside the ClunkyClicker folder by default. <b>Clear</b> empties the list after asking you to confirm.</p>
   <p>While a macro runs, the message line shows the run number, the current step and the progress within that step.</p>
+</section>
+
+<section id="hold">
+  <h2>Hold keys</h2>
+  <p>Many games need a key held down the whole time: <kbd>W</kbd> to walk, <kbd>Shift</kbd> to run, the left mouse button to mine or charge. ClunkyClicker can keep holding them for you.</p>
+  <ol>
+    <li>Hold the key (or several, like <kbd>W</kbd> + <kbd>Shift</kbd>, or a mouse button).</li>
+    <li>Press <kbd>Insert</kbd> (or your chosen hotkey) while still holding them.</li>
+    <li>Let go. They stay held, and the status box shows <b>Held: W + Left Shift</b>.</li>
+  </ol>
+  <p>To stop, <b>press that key again</b>: it's released when you let go of it. Press <kbd>Insert</kbd> on its own, or click the status box, to let go of everything at once.</p>
+  <p>It works with every keyboard key except the Windows keys and ClunkyClicker's other hotkeys, and with the left, right and middle mouse buttons and the two side buttons (Mouse 4 / 5).</p>
+  <p><b>Keys to hold when nothing is held</b> (Hotkeys &amp; settings tab): if you always hold the same thing, type it there, for example <code>W</code>, <code>W, LSHIFT</code> or <code>LMB</code>. Then <kbd>Insert</kbd> on its own starts holding it, and <kbd>Insert</kbd> again (or pressing the key) stops. Mouse buttons are <code>LMB</code>, <code>RMB</code>, <code>MMB</code>, <code>MOUSE4</code> and <code>MOUSE5</code>.</p>
+  <ul>
+    <li><b>Switching windows lets go</b> (on by default): when another window comes to the front (Alt+Tab, a chat pop-up), everything is released so a held key doesn't end up somewhere else. Untick <i>Let go of held keys when I switch to another window</i> to keep holding.</li>
+    <li>Closing ClunkyClicker lets go of everything too.</li>
+    <li>A held key doesn't auto-repeat the way a key held in a text box does ("wwww"). Games only check whether the key is down, so that doesn't matter there.</li>
+  </ul>
+  <div class="note">With your own held keys, ClunkyClicker doesn't press anything: it just holds back the "key released" signal until you're done, so the game sees your real key press. Keys from the <i>Keys to hold when nothing is held</i> list are pressed by ClunkyClicker, like the autoclicker's clicks, so games that ignore simulated input may ignore those.</div>
 </section>
 
 <section id="invert">
@@ -345,6 +365,7 @@
     <li><b>Keep this window on top</b>: ClunkyClicker stays above other windows.</li>
     <li><b>Show tooltips after N ms</b>: hover over almost anything for a second and a short explanation pops up. Change the delay (100–5000 ms), or untick to turn tooltips off.
       <figure><img src="{{tooltip}}" alt="Tooltip example"><figcaption>A tooltip after hovering over the click interval.</figcaption></figure></li>
+    <li><b>Hold keys</b>: <i>Let go of held keys when I switch to another window</i> and <i>Keys to hold when nothing is held</i>. See <a href="#hold">Hold keys</a>.</li>
     <li><b>Appearance</b>: Match Windows, Light or Dark. See <a href="#theme">Light / dark</a>.</li>
     <li><b>Precise timing at every speed</b> (off by default): at 10 ms and slower, ClunkyClicker sleeps between clicks, so each click may land up to about 1 ms late while the overall rate stays exact and CPU use is near zero. Tick this for sub-millisecond accuracy at every speed, at the cost of more CPU while clicking. Below 10 ms it's always precise.</li>
     <li><b>Stop clicking if the app being clicked closes or crashes</b> (on by default): when you start the autoclicker or a macro, ClunkyClicker notes which program's window is under the click spot. If that program exits, clicking stops, so clicks don't land on whatever is underneath (your desktop, another app).</li>
@@ -384,6 +405,7 @@
     <tr><td>build.bat says it can't overwrite the .exe</td><td>ClunkyClicker is still running. build.bat normally closes it for you (<code>ClunkyClicker.exe --exit</code>); if that fails, right-click the tray icon → Exit and build again.</td></tr>
     <tr><td>My mouse shows as a receiver or "Wireless Mouse"</td><td>Logitech receivers are asked which mouse is paired a couple of seconds after ClunkyClicker starts (the mouse may need to be awake). Some mice only report a generic name, and other brands may not answer at all. Double-click the row on the Click stats tab and give it a name.</td></tr>
     <tr><td>The game crashes or freezes after running a while</td><td>Very fast clicking (1 ms, Double = about 1,500–2,000 clicks a second) can be more than some games keep up with, and their memory keeps growing until they crash. Run <a href="#maxrate">Find max rate</a> on the game to see the fastest speed it keeps up with, or try Single instead of Double, or 4–10 ms, and turn off the game's own particles or effects if it has them. The <a href="#diag">Diagnostics log</a> records what happened.</td></tr>
+    <tr><td>A key or mouse button seems stuck down</td><td>Press it once, or press the Hold hotkey (<kbd>Insert</kbd>) on its own, or click the <b>Held</b> status box. Closing ClunkyClicker lets go of everything too.</td></tr>
     <tr><td>Windows Defender flags the .exe</td><td>That's a false positive common with home-built Python programs. Allow it, or run <code>clunkyclicker.pyw</code> directly with Python.</td></tr>
   </table>
   <h3 id="diag">Diagnostics</h3>
@@ -402,6 +424,6 @@
 </section>
 
 </main>
-<footer>ClunkyClicker 1.5.9</footer>
+<footer>ClunkyClicker 1.6.0</footer>
 </body>
 </html>
